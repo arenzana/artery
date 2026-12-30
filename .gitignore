@@ -1,0 +1,6 @@
+.blood
+.env
+.env.*
+*.op.env
+*.log
+.DS_Store
