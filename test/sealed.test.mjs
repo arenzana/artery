@@ -7,6 +7,8 @@ import { decodeHeader } from "../client/src/frames.ts";
 import { Keyring } from "../client/src/keys.ts";
 import { pass, sleep, startArtery, until } from "./lib/artery.mjs";
 import { enter, events, hears, isTone, listen, look, openPage, sees, startBrowsers, startPages } from "./lib/browsers.mjs";
+import { WRONG, announced } from "./lib/keys.mjs";
+import { joinBare } from "./lib/bare.mjs";
 import { startWire } from "./lib/network.mjs";
 
 const KINDS = ["chromium", "webkit", "firefox"];
@@ -50,8 +52,8 @@ const tapped = (page) =>
     window.RTCRtpScriptTransform = function (worker, options) { return new Real(options.way === "in" ? make() : worker, options); };
   });
 const taken = (page) => page.evaluate(() => window.taken);
-/** The key and number that each recorded frame says it has. */
-const headers = (frames) => frames.map(({ isPicture, start }) => {
+/** The key and number that each recorded frame says it has. Chromium makes some of its own that are empty. */
+const headers = (frames) => frames.filter(({ size }) => size > 0).map(({ isPicture, start }) => {
   const clear = !isPicture ? 0 : (start[0] & 1) === 0 ? 10 : 3;
   const { key, counter } = decodeHeader(Uint8Array.from(start.slice(clear)));
   return { turn: Number(key >> 2n), kind: Number(key & 3n), counter: Number(counter) };
@@ -132,6 +134,63 @@ test("whoever comes or leaves changes the key that's sent with, and the call goe
   await hears(ada, { maya: 700 });
   await hears(maya, { ada: 1500 });
   await leaveAll([maya, spy, ada]);
+});
+
+test("somebody whose keys can't be used, vouched for or not, is refused, and the others go on", async () => {
+  const place = (person) => ({ app: "demo", call: "unusable", person });
+  const [maya, leo] = [await openPage(open.chromium, pages), await openPage(open.webkit, pages)];
+  await enterVouched(maya, "unusable", "maya", 700);
+  await enterVouched(leo, "unusable", "leo", 1100);
+  await hears(leo, { maya: 700 });
+  for (const [i, wrong] of WRONG.entries()) {
+    const keys = await announced(place(`eve${i}`), { wrong, vouch: vouchFor("unusable", `eve${i}`) });
+    const eve = await joinBare(artery, undefined, { type: "join", pass: pass("unusable", `eve${i}`), keys });
+    await until(`${wrong}: refused`, async () => (await events(maya, "refused")).some((e) => e.id === `eve${i}` && e.reason === "malformed"));
+    eve.close();
+  }
+  assert.deepEqual(await maya.evaluate(() => window.call.people.map((p) => p.id)), ["leo"]);
+  // Somebody good who comes after them still gets everyone's keys.
+  const ada = await openPage(open.firefox, pages);
+  await enterVouched(ada, "unusable", "ada", 1500);
+  await Promise.all([hears(ada, { maya: 700, leo: 1100 }), hears(maya, { leo: 1100, ada: 1500 })]);
+  assert.deepEqual([...(await events(maya, "end")), ...(await events(leo, "end"))], []);
+  await leaveAll([maya, leo, ada]);
+});
+
+test("nobody who leaves can open more than two seconds of what follows, though others left just before", async () => {
+  // An Artery that never says that it passed a key on, so that each takes as long as it can.
+  const locked = [];
+  const mute = (page) => page.routeWebSocket(/\/v1\//, (near) => {
+    const far = near.connectToServer();
+    near.onMessage((data) => {
+      const message = JSON.parse(data);
+      if (message.type === "keys") locked.push({ number: message.number, to: message.boxes.map((box) => box.to) });
+      far.send(data);
+    });
+    far.onMessage((data) => { if (JSON.parse(data).type !== "keys-sent") near.send(data); });
+  });
+  const maya = await openPage(open.chromium, pages, { prepare: mute });
+  await enter(maya, "leavers", "maya", { frequency: 700 });
+  const spy = await openPage(open.chromium, pages, { prepare: tapped });
+  await enter(spy, "leavers", "spy");
+  const leavers = [];
+  for (const name of ["ada", "eve", "leo"]) {
+    const person = name;
+    leavers.push(await joinBare(artery, undefined, { type: "join", pass: pass("leavers", person), keys: await announced({ app: "demo", call: "leavers", person }) }));
+  }
+  const newest = async () => headers(await taken(spy)).at(-1)?.turn;
+  const device = leavers.map((it) => it.joined.device);
+  await until("everybody's key is used", async () => { const all = locked.find((it) => device.every((d) => it.to.includes(d))); return all && (await newest()) >= all.number; });
+  const left = [];
+  for (const it of leavers) { left.push(Date.now()); it.close(); await sleep(400); }
+  for (const [i, at] of left.entries()) {
+    // The last key that was locked for them, and when something newer was in use.
+    await until("a key without them", async () => (await newest()) > Math.max(...locked.filter((it) => it.to.includes(device[i])).map((it) => it.number)));
+    const after = Date.now() - at;
+    console.log(`    leaver ${i + 1} could open what was sent for ${after} ms`);
+    assert.ok(after < 2800, `${after} ms`);
+  }
+  await leaveAll([maya, spy]);
 });
 
 test("no key and number come twice, over a connection that's cut and a reload", async (t) => {

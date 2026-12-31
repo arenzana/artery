@@ -9,7 +9,7 @@ export type Ask =
   | { do: "meet"; device: string; person: string; keys: string | undefined }
   | { do: "forget"; device: string }
   | { do: "turn" }
-  | { do: "use"; number: number }
+  | { do: "use"; number: number; within: number }
   | { do: "receive"; device: string; number: number; box: string }
   | { do: "code" }
   | { do: "counts" };
@@ -55,8 +55,10 @@ async function answer(ask: Ask): Promise<unknown> {
       return made().forget(ask.device);
     case "turn":
       return made().turn();
+    // Timed here, since a page that's hidden has its timers slowed. Whichever time comes first counts, and an older key never
+    // follows a newer one.
     case "use":
-      return made().use(ask.number);
+      return void setTimeout(() => ring?.use(ask.number), ask.within);
     case "receive": {
       const isNew = await made().receive(ask.device, ask.number, ask.box);
       for (const seat of [...isWaiting]) if (isNew && seats.get(seat)?.device === ask.device) {

@@ -107,6 +107,8 @@ const MEDIA_WITHIN = 6000;
 /** How long the server may take to pass a new key on, and how long it then travels, before it's used. */
 const KEYS_WITHIN = 2000;
 const KEYS_TRAVEL = 100;
+/** How far new keys are apart at least, so that people who come and go quickly don't make us send more than we may. */
+const KEYS_APART = 100;
 const RETRY_AFTER = [0, 300, 700, 1500, 3000];
 /** How long to go on trying when nothing answers. */
 const GIVE_UP_AFTER = 120_000;
@@ -340,7 +342,6 @@ export class Call extends EventTarget {
   #inbox: Promise<void> = Promise.resolve();
   #turning: Promise<void> | undefined;
   #isKeyOld = false;
-  #keysSent: ((number: number) => void) | undefined;
   #lastSeat = 0;
 
   /** @internal Use `join`. */
@@ -554,7 +555,7 @@ export class Call extends EventTarget {
         await sealing.ask({ do: "receive", device: message.device, number: message.number, box: message.box }).catch(() => undefined);
         return undefined;
       case "keys-sent":
-        this.#keysSent?.(message.number);
+        await sealing.ask({ do: "use", number: message.number, within: KEYS_TRAVEL });
         return undefined;
       default:
         return message;
@@ -591,18 +592,18 @@ export class Call extends EventTarget {
     this.#emit("safety-code", { safetyCode: code });
   }
 
+  /**
+   * Makes new keys until one is newer than every change. None waits for the one before to be used, or whoever left in between
+   * would have the longer to listen.
+   */
   async #turnKeys(sealing: Sealing): Promise<void> {
     while (this.#isKeyOld && !this.#isOver()) {
       this.#isKeyOld = false;
       const { number, boxes } = await sealing.turn();
-      if (boxes.length > 0) {
-        const sent = new Promise<void>((done) => (this.#keysSent = (which) => { if (which === number) done(); }));
-        this.#say({ type: "keys", number, boxes });
-        // Used even if nobody says that it arrived, so that whoever left can't go on listening.
-        await Promise.race([sent, wait(KEYS_WITHIN)]);
-        await wait(KEYS_TRAVEL);
-      }
-      await sealing.ask({ do: "use", number });
+      if (boxes.length > 0) this.#say({ type: "keys", number, boxes });
+      // Used even if nobody says that it arrived, so that whoever left can't go on listening.
+      await sealing.ask({ do: "use", number, within: boxes.length > 0 ? KEYS_WITHIN : 0 });
+      await wait(KEYS_APART);
     }
   }
 

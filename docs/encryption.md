@@ -48,9 +48,11 @@ key. Nothing is ever sent or played as it was.
 person's, and count their frames from zero. A new key begins after every change, after every new connection, and when the page
 is loaded again.
 
-**A new key takes a moment.** It's used 0.1 seconds after Artery says that it was passed on, or after 2 seconds if Artery says nothing. Until then,
-somebody who has just left could still open what's sent, if Artery gave it to them. The key before opens frames that were on
-their way for 10 seconds more.
+**A new key takes a moment.** It's made at once, which takes a few milliseconds for each person, and at most ten are begun in a
+second. It's used 0.1 seconds after Artery says that it was passed on, or after 2 seconds if Artery says nothing. Until then,
+somebody who has just left could still open what's sent, if Artery gave it to them. When several leave one after another, each has
+a key of their own to end that, and none waits for the one before. The key before opens frames that were on their way for 10
+seconds more.
 
 The ordinary encryption between each browser and Artery stays, around all of this.
 
