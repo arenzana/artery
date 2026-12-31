@@ -339,6 +339,8 @@ test("a flood of tiny packets over TCP holds nobody up", async (t) => {
   console.log(`    the others waited ${waits[20].toFixed(1)} ms at the median, and ${waits.at(-1).toFixed(1)} at most`);
   assert.ok(waits[20] < 20, `${waits[20]} ms`);
   it.close();
+  // While it's that busy nobody new is let in, which `joinBare` waits out. The next test's people don't.
+  (await joinBare(artery, pass("after the flood", "ada"))).close();
   await isWell();
 });
 
