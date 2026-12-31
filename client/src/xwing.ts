@@ -65,6 +65,16 @@ export async function newKeyPair(): Promise<KeyPair> {
   return { publicKey: new Uint8Array(await XWing.serializePublicKey(publicKey)), privateKey };
 }
 
+/** Whether something can be locked for a public key: any bytes have the right length, but not all of them are a key. */
+export function isUsable(publicKey: Bytes): boolean {
+  try {
+    ml_kem768_x25519.encapsulate(publicKey);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Locks something for whoever has the private key. `about` has to be the same when it's opened. */
 export async function lockFor(publicKey: Bytes, about: Bytes, content: Bytes): Promise<{ enc: Bytes; ct: Bytes }> {
   const recipientPublicKey = await XWing.deserializePublicKey(publicKey);

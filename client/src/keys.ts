@@ -1,7 +1,7 @@
 // Who's in a call and with which keys, and the keys that go between them. docs/encryption.md says how and why.
 // No cryptographer has reviewed this.
 import { type Bytes, FrameKey, Opener, Refused, Sealer, clearBytes, concat, decodeHeader } from "./frames.ts";
-import { ENCAPSULATED_BYTES, type KeyPair, PUBLIC_BYTES, lockFor, newKeyPair, unlock } from "./xwing.ts";
+import { ENCAPSULATED_BYTES, type KeyPair, PUBLIC_BYTES, isUsable, lockFor, newKeyPair, unlock } from "./xwing.ts";
 
 /** The call and the person that a pass is for. */
 export interface Place { app: string; call: string; person: string }
@@ -136,6 +136,8 @@ export class Keyring {
     if (known?.name === them.name) return;
     // One device can't become another, and nobody's keys can be in two places, our own included.
     if (known || them.name === this.#me.name || [...this.#others.values()].some((other) => other.name === them.name)) throw new Refused("repeated");
+    // Found out here, it's their problem alone. Later, nobody would get a new key.
+    if (!isUsable(them.lock)) throw new Refused("malformed");
     this.#others.set(device, them);
   }
 
