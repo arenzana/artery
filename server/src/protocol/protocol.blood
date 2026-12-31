@@ -175,6 +175,12 @@ fn read_keys(c: std.json.Cursor) -> Said fails { Bad } {
     .Keys { number: number_of(c, "number")?, boxes }
 }
 
+fn has_twice(mut names: Vec<str>) -> bool {
+    names.sort()
+    for i in 1..names.len() { if names[i] == names[i - 1] { return true } }
+    false
+}
+
 fn read_offer(c: std.json.Cursor) -> Said fails { Bad } {
     let id = number_of(c, "id")?
     let sdp = text_of(c, "sdp", MAX_MESSAGE)?
@@ -190,14 +196,18 @@ fn read_offer(c: std.json.Cursor) -> Said fails { Bad } {
         sends.push(Sends { mid, kind, muted: flag_of(item, "muted")? })
     }
     let wants: Vec<Wants> = []
+    let tracks: Vec<str> = []
     for json in items_of(c, "wants", MAX_WANTS)? {
         let item = std.json.Cursor.new(json)
         let mid = mid_of(item)?
         mids.push(mid.clone())
-        wants.push(Wants { mid, track: text_of(item, "track", 64)?, size: size_of(item, .Some(.Large))? })
+        let track = text_of(item, "track", 64)?
+        if !track.is_empty() { tracks.push(track.clone()) }
+        wants.push(Wants { mid, track, size: size_of(item, .Some(.Large))? })
     }
-    mids.sort()
-    for i in 1..mids.len() { if mids[i] == mids[i - 1] { fail Bad { why: "The same `mid` is used twice" } } }
+    if has_twice(mut mids) { fail Bad { why: "The same `mid` is used twice" } }
+    // Every copy of a track costs as much as another listener.
+    if has_twice(mut tracks) { fail Bad { why: "The same `track` is wanted twice" } }
     .Offer { id, sdp, sends, wants }
 }
 
