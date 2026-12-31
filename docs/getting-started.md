@@ -1,19 +1,12 @@
 # Getting started
 
-> There's no image to pull yet, so the first step builds one from this repository. Calls are
-> [encrypted end to end](encryption.md), which no cryptographer has reviewed.
+> Calls are [encrypted end to end](encryption.md), which no cryptographer has reviewed.
 
 By the end you'll have a page where two people can talk. You need Docker, and Node for the example's server.
 
 ## 1. Run Artery
 
-From this repository's folder:
-
-```sh
-docker build -t artery .
-```
-
-Then, in an empty folder of your own, make up a secret for your app and put it in `apps.json`:
+In an empty folder of your own, make up a secret for your app and put it in `apps.json`:
 
 ```sh
 cat > apps.json <<EOF
@@ -21,7 +14,7 @@ cat > apps.json <<EOF
 EOF
 docker run --rm -p 7880:7880 -p 7882:7882/udp -p 7882:7882/tcp \
   -v "$PWD/apps.json:/etc/artery/apps.json:ro" -e APPS_FILE=/etc/artery/apps.json \
-  -e MEDIA_ADDRESSES=127.0.0.1 artery
+  -e MEDIA_ADDRESSES=127.0.0.1 ghcr.io/arenzana/artery:0.1.0
 ```
 
 `7880` is for your app and browsers, and `7882` is for sound and pictures. Firefox sends no media to `127.0.0.1`, so for

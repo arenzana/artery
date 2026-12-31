@@ -8,8 +8,10 @@ RUN node build.mjs
 
 FROM debian:trixie-slim AS server
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends clang lld curl ca-certificates git libc6-dev libssl3t64 >/dev/null
-RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o /install.sh && sh /install.sh
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o /install.sh && sh /install.sh --version 0.0.28
 ENV PATH=/root/.blood/bin:$PATH
+# For any 64-bit processor of its kind, such as a Raspberry Pi's, and not only the one that builds it.
+ENV BLOOD_CPU=generic
 WORKDIR /server
 COPY server/package.blood server/package.lock ./
 RUN blood pkg fetch

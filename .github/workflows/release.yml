@@ -1,0 +1,81 @@
+# A version's tag, such as v0.1.0: runs every check, builds the image on Intel/AMD and on ARM, starts each, pushes both to
+# ghcr.io/arenzana/artery as one, signs it with cosign (keyless, by GitHub's identity) and writes the release from
+# CHANGELOG.md.
+name: Release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/arenzana/artery
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  numbers:
+    name: The version is the same everywhere
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          v=${GITHUB_REF_NAME#v}
+          grep -qF "version: \"$v\"" server/package.blood
+          grep -qF "$IMAGE:$v" compose.yaml
+          grep -q "^## $v " CHANGELOG.md
+
+  image:
+    name: Image (${{ matrix.arch }})
+    needs: [checks, numbers]
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, on: ubuntu-latest }
+          - { arch: arm64, on: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 40
+    permissions: { contents: read, packages: write }
+    env: { BUILT: "ghcr.io/arenzana/artery:${{ github.sha }}-${{ matrix.arch }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      # Without a cache, so that the system's libraries are as new as they can be.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: { context: ., load: true, no-cache: true, pull: true, provenance: false, tags: "${{ env.BUILT }}" }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      # A call through this very image, on each kind of processor.
+      - run: docker tag "$BUILT" artery-test && cd test && npm ci --ignore-scripts --no-audit --no-fund && npx playwright-core install --with-deps --only-shell chromium && node --test --test-timeout=120000 --test-force-exit docker.test.mjs compose.test.mjs
+      # Exactly what was started, and not another build of it.
+      - run: docker push -q "$BUILT"
+
+  release:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions: { contents: write, packages: write, id-token: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: One image for both, signed
+        id: image
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          docker buildx imagetools create -t "$IMAGE:$v" -t "$IMAGE:latest" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.version=$v" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$v" | awk '/^Digest:/ { print $2; exit }')
+          cosign sign --yes "$IMAGE@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: The release, from CHANGELOG.md
+        env: { GH_TOKEN: "${{ github.token }}", DIGEST: "${{ steps.image.outputs.digest }}" }
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          # shellcheck disable=SC2016
+          { awk -v at="## $v " 'index($0, at) == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md; printf '\nImage: `%s:%s`, for Intel/AMD and ARM, signed with cosign.\nDigest: `%s`\n' "$IMAGE" "$v" "$DIGEST"; } > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Artery $v" --notes-file notes.md
