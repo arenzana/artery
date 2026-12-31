@@ -1,0 +1,76 @@
+# Checks every push to main and every pull request. Nothing is published. Actions are pinned by commit.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fast:
+    name: Server, client, API and documents
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24, cache: npm, cache-dependency-path: "*/package-lock.json" }
+      - name: Install Blood
+        run: |
+          version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' server/package.blood)
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang lld >/dev/null
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o /tmp/install.sh && sh /tmp/install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: cd server && blood pkg fetch
+      - run: cd test && npm ci --ignore-scripts --no-audit --no-fund && npx playwright-core install --with-deps --only-shell chromium
+      - run: ./test.sh
+      - run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact --no-banner --exit-code 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built
+          retention-days: 1
+          # Something from the top folder, so that the paths are kept as they are.
+          path: |
+            README.md
+            server/build/artery
+            client/dist
+
+  calls:
+    name: ${{ matrix.suite }}
+    needs: fast
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [calls, pictures, ways, hostile, shaky chromium-webkit, shaky firefox-chromium]
+    env: { SUITE: "${{ matrix.suite }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24, cache: npm, cache-dependency-path: test/package-lock.json }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: built }
+      - run: cd test && npm ci --ignore-scripts --no-audit --no-fund && npx playwright-core install --with-deps chromium firefox webkit
+      - run: |
+          chmod +x server/build/artery
+          export ARTERY="$PWD/server/build/artery" PAIR="${SUITE#* }"
+          node --test --test-timeout=120000 --test-force-exit "test/${SUITE%% *}.test.mjs"
+
+  image:
+    name: Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: { context: ., load: true, tags: artery-test, cache-from: type=gha, cache-to: "type=gha,mode=max" }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - run: cd test && npm ci --ignore-scripts --no-audit --no-fund && npx playwright-core install --with-deps --only-shell chromium && node --test --test-timeout=120000 --test-force-exit docker.test.mjs
