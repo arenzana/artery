@@ -18,3 +18,4 @@
 - [The protocol](PROTOCOL.md): the messages under `artery.js`, for making another client
 - [Security](SECURITY.md): what it's built on, what was reviewed, and what's known to be weak
 - [The trial](TRIAL.md): what was measured, and with what
+- [Beside LiveKit](comparison.md): what the same calls cost each, and how to measure it again
