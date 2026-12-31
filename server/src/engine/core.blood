@@ -129,9 +129,15 @@ struct Member {
     since: u64
     tracks: Vec<Track>
     seats: Vec<Seat>
+    /// Their public keys in a call that's encrypted end to end, and the newest key that each other device locked for them. Those
+    /// are kept for when they come back, as nobody knows what a dying connection still brought them.
+    keys: Option<str>
+    boxes: Vec<Boxed>
 }
 
-struct Call { app: u64, id: str, began: i64, members: Vec<u64>, count: u64 }
+struct Boxed { from: str, number: u64, box: str }
+
+struct Call { app: u64, id: str, began: i64, members: Vec<u64>, count: u64, is_sealed: bool }
 
 /// A browser's WebSocket.
 @derive(Copy)
@@ -232,7 +238,7 @@ fn seen_track(t: Track) -> artery.protocol.TrackSeen { artery.protocol.TrackSeen
 fn Member.seen(m: Member) -> artery.protocol.Seen {
     let tracks: Vec<artery.protocol.TrackSeen> = []
     for t in m.tracks { tracks.push(seen_track(t)) }
-    artery.protocol.Seen { device: m.device.clone(), person: m.pass.person.clone(), name: m.pass.name.clone(), data: m.pass.data.clone(), tracks }
+    artery.protocol.Seen { device: m.device.clone(), person: m.pass.person.clone(), name: m.pass.name.clone(), data: m.pass.data.clone(), keys: m.keys.clone(), tracks }
 }
 
 /// Everyone in a call but one member.
@@ -290,7 +296,7 @@ pub fn Core.heard(mut c: Core, socket: u64, text: str, now: Now) needs { blood_c
     }
     let .Some(number) = s.member else {
         return match said {
-            .Join { pass } => c.join(socket, pass, now)
+            .Join { pass, keys } => c.join(socket, pass, keys, now)
             .Resume { token } => c.resume(socket, token)
             _ => c.refuse(socket, "no-pass", "The first message has to be a pass", artery.protocol.CLOSE_REFUSED)
         }
@@ -300,6 +306,7 @@ pub fn Core.heard(mut c: Core, socket: u64, text: str, now: Now) needs { blood_c
         .Offer { id, sdp, sends, wants } => c.offer(socket, number, id, sdp, sends, wants, now)
         .Mute { track, muted } => c.mute(number, track, muted)
         .Quality { track, size } => c.resize(number, track, size, now)
+        .Keys { number: turn, boxes } => c.pass_keys(socket, number, turn, boxes)
         .Leave => { c.remove(number, now); c.todo.push(.Close { socket, code: artery.protocol.CLOSE_NORMAL }) }
         .Ping => c.say(.Some(socket), artery.protocol.pong())
     }
@@ -321,7 +328,7 @@ fn Core.is_full(c: Core, now: Now) -> bool {
     c.busy + coming >= FULL
 }
 
-fn Core.join(mut c: Core, socket: u64, text: str, now: Now) needs { blood_crypto.Native } {
+fn Core.join(mut c: Core, socket: u64, text: str, keys: Option<str>, now: Now) needs { blood_crypto.Native } {
     let pass = match try artery.passes.check(text, c.setup.apps, now.seconds()) {
         .Ok(pass) => pass
         .Err(why) => return c.refuse(socket, why.code(), why.words(), artery.protocol.CLOSE_REFUSED)
@@ -331,6 +338,11 @@ fn Core.join(mut c: Core, socket: u64, text: str, now: Now) needs { blood_crypto
     let key = key_of(pass.app, pass.call)
     let max_people = c.setup.apps[pass.app].max_people
     if c.calls.get_view_str(key) is .Some(call) {
+        // Whoever isn't encrypted can't understand the others, and must never make them do without it.
+        if call.is_sealed != keys.is_some() {
+            let words: str = if call.is_sealed { "The call is encrypted end to end, and this browser didn't ask for that" } else { "The call isn't encrypted end to end, and this browser asked for that" }
+            return c.refuse(socket, "other-encryption", words, artery.protocol.CLOSE_REFUSED)
+        }
         if call.members.len() >= max_people { return c.refuse(socket, "call-full", "The call is full", artery.protocol.CLOSE_REFUSED) }
     } else {
         let running: u64 = 0
@@ -352,11 +364,11 @@ fn Core.join(mut c: Core, socket: u64, text: str, now: Now) needs { blood_crypto
     }
     c.last = number
     let is_new = !c.calls.contains_str(key)
-    if is_new { c.calls.insert(key.clone(), Call { app: pass.app, id: pass.call.clone(), began: now.millis(), members: [], count: 0 }) }
+    if is_new { c.calls.insert(key.clone(), Call { app: pass.app, id: pass.call.clone(), began: now.millis(), members: [], count: 0, is_sealed: keys.is_some() }) }
     if c.calls.index_of_str_opt(key) is .Some(at) { c.calls.with_value_mut(at) { mut call => call.members.push(number) } }
     c.places.insert(number, c.members.len())
     c.members.push(Member {
-        number, call: key.clone(), device: device.clone(), pass: pass.clone(), can, token: token.clone(), socket: .Some(socket), lost_at: .None, joined: now.millis(), since: now.mono, tracks: [], seats: []
+        number, call: key.clone(), device: device.clone(), pass: pass.clone(), can, token: token.clone(), socket: .Some(socket), lost_at: .None, joined: now.millis(), since: now.mono, tracks: [], seats: [], keys: keys.clone(), boxes: []
     })
     c.links.push_linear(move link)
     c.tokens.insert(token.clone(), number)
@@ -397,6 +409,25 @@ fn Core.resume(mut c: Core, socket: u64, token: str) {
     let people = c.others(c.members[at].call, number)
     let text = artery.protocol.joined(c.members[at].device, token, c.members[at].can, people)
     c.say(.Some(socket), text)
+    for b in c.members[at].boxes.clone() { c.say(.Some(socket), artery.protocol.key_sent(b.from, b.number, b.box)) }
+}
+
+/// Gives each device in the call the key that was locked for it. They can't be read here.
+fn Core.pass_keys(mut c: Core, socket: u64, number: u64, turn: u64, boxes: Vec<artery.protocol.Box>) {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    let (call, from) = (c.members[at].call.clone(), c.members[at].device.clone())
+    let numbers = if c.calls.get_view_str(call) is .Some(found) { found.members.clone() } else { return }
+    for b in boxes {
+        for n in numbers {
+            let .Some(to) = c.places.get_cloned(n) else { continue }
+            if n == number || c.members[to].device != b.to { continue }
+            c.members[to].boxes.retain({ old => old.from != from })
+            c.members[to].boxes.push(Boxed { from: from.clone(), number: turn, box: b.box.clone() })
+            let socket_of = c.members[to].socket
+            c.say(socket_of, artery.protocol.key_sent(from, turn, b.box))
+        }
+    }
+    c.say(.Some(socket), artery.protocol.keys_sent(turn))
 }
 
 /// Keeps what's known of a link's names and answers in step, after anything was done with it.
@@ -662,6 +693,7 @@ fn Core.remove(mut c: Core, number: u64, now: Now) needs { blood_crypto.Native }
     if c.calls.index_of_str_opt(m.call) is .Some(i) {
         c.calls.with_value_mut(i) { mut call => call.members.retain({ n => n != number }); is_empty = call.members.is_empty() }
     }
+    for other in mut c.members { if other.call == m.call { other.boxes.retain({ b => b.from != m.device }) } }
     c.connect(m.call)
     c.tell(m.call, number, artery.protocol.person_left(m.device))
     if c.devices_of(m.call, m.pass.person).is_empty() { c.note(m.call, "person.left", .Some(m.pass.person.clone()), .None, now) }

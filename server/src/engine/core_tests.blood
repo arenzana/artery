@@ -864,3 +864,75 @@ test "a camera in sizes of other names is refused" {
         }
     }
 }
+
+/// What a browser was told that has this in it.
+fn World.told_with(w: World, i: u64, part: str) -> Vec<str> { [t.clone() for t in w.browsers[i].told if t.contains(part)] }
+
+/// Somebody who asks for encryption, with public keys that are only a word here.
+fn World.join_sealed(mut w: World, call: str, person: str) -> u64 needs { blood_crypto.Native } fails { rtcerr.Error, ice.Error, blood_crypto.CryptoError, std.Malformed } {
+    let i = w.show("nothing")?
+    w.browsers[i].told.clear()
+    w.browsers[i].closed = .None
+    w.browsers[i].socket = 1000 + i
+    let now = w.now()
+    w.core.opened(1000 + i, now)
+    let pass = signed("demo", call, person, "", w)?
+    w.say(i, "{\"type\":\"join\",\"pass\":${std.json.encode(pass)},\"keys\":\"keys-of-$person\"}")
+    i
+}
+
+fn World.word(w: World, i: u64, key: str) -> str fails { std.json.Bad, std.NotFound } { std.json.Value.parse(w.browsers[i].told[0])?.get(key)?.as_str() ?? "" }
+
+test "a call is encrypted for everyone in it or for nobody" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(25, 10)?
+        let went: Option<bool> = try {
+            let maya = w.join_sealed("sealed", "maya")?
+            let leo = w.show(signed("demo", "sealed", "leo", "", w)?)?
+            assert w.told_with(leo, "other-encryption").len() == 1 && w.browsers[leo].closed == .Some(artery.protocol.CLOSE_REFUSED)
+            let _ = w.show(signed("demo", "open", "maya", "", w)?)?
+            let late = w.join_sealed("open", "leo")?
+            assert w.told_with(late, "other-encryption").len() == 1
+            assert w.told_with(maya, "\"join\"").is_empty()
+            true
+        }
+        assert went == .Some(true)
+        (move w).end()
+    }
+}
+
+test "keys reach the device they're locked for, and again after a time away" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(25, 10)?
+        let went: Option<bool> = try {
+            let maya = w.join_sealed("sealed", "maya")?
+            let leo = w.join_sealed("sealed", "leo")?
+            let ada = w.join_sealed("sealed", "ada")?
+            let far = w.join_sealed("elsewhere", "far")?
+            assert w.told_with(maya, "keys-of-leo").len() == 1 && w.told_with(ada, "keys-of-maya").len() == 1
+            let (m, l, f) = (w.word(maya, "device")?, w.word(leo, "device")?, w.word(far, "device")?)
+            w.say(maya, "{\"type\":\"keys\",\"number\":1,\"boxes\":[{\"to\":\"$l\",\"box\":\"one\"},{\"to\":\"$f\",\"box\":\"astray\"},{\"to\":\"$m\",\"box\":\"own\"},{\"to\":\"nobody\",\"box\":\"x\"}]}")
+            assert w.told_with(leo, "\"box\":\"one\"").len() == 1 && w.told_with(maya, "keys-sent").len() == 1
+            for i in [maya, ada, far] { assert w.told_with(i, "\"box\"").is_empty() }
+            w.say(maya, "{\"type\":\"keys\",\"number\":2,\"boxes\":[{\"to\":\"$l\",\"box\":\"two\"}]}")
+
+            // Leo's connection dies, and he comes back on another.
+            let token = w.word(leo, "resume")?
+            let now = w.now()
+            w.core.closed(w.browsers[leo].socket, false, now)
+            w.say(maya, "{\"type\":\"keys\",\"number\":3,\"boxes\":[{\"to\":\"$l\",\"box\":\"three\"}]}")
+            w.browsers[leo].told.clear()
+            w.browsers[leo].socket = 2000
+            w.core.opened(2000, now)
+            w.say(leo, "{\"type\":\"resume\",\"token\":\"$token\"}")
+            assert w.told_with(leo, "\"box\"").len() == 1 && w.told_with(leo, "three").len() == 1
+
+            // Whoever has left leaves no keys behind.
+            w.say(maya, "{\"type\":\"leave\"}")
+            assert w.core.members.all({ x => x.boxes.is_empty() })
+            true
+        }
+        assert went == .Some(true)
+        (move w).end()
+    }
+}

@@ -1,12 +1,12 @@
 # Artery's documentation
 
-> Calls, cameras, screens, the HTTP API and webhooks are built. **End-to-end encryption isn't**, and its page says so.
+> Everything here is built. **No cryptographer has reviewed the encryption**, and nobody but its makers the rest.
 > There's been no release, and nobody but its makers has reviewed it.
 
 **Start here**
 - [Getting started](getting-started.md): from nothing to two people talking
 - [How it works](how-it-works.md): what happens in a call, and who is trusted with what
-- [End-to-end encryption](encryption.md): the design, and why it isn't built
+- [End-to-end encryption](encryption.md): how it works, how to know who's there, and what it won't do
 
 **Do something**
 - [Sign a pass](passes.md), in JavaScript, Python and Go

@@ -2,9 +2,11 @@
  * Artery in the browser: joins a call, sends your voice, camera and screen, and plays everyone else's.
  * What it says to the server is in docs/PROTOCOL.md.
  */
+import { Sealing, Unsealed } from "./sealing.ts";
+import type { Kind, Place } from "./keys.ts";
 
+export type { Kind };
 export type Right = "hear" | "voice" | "camera" | "screen";
-export type Kind = "voice" | "camera" | "screen" | "screen-sound";
 /** How large a picture to receive: "none" stops it, and costs nothing. */
 export type Size = "small" | "large" | "none";
 export type State = "connecting" | "connected" | "reconnecting" | "ended";
@@ -12,11 +14,27 @@ export type State = "connecting" | "connected" | "reconnecting" | "ended";
 export interface JoinOptions {
   /** Gets a new pass from your server, for coming back after a long time away. It throws if they may not come back. */
   renew?: () => Promise<string>;
-  /** Only "transport" is built so far, and it has to be asked for: Artery can then hear and see the call. */
+  /**
+   * "end-to-end" unless you say otherwise: only the people in the call can open what's sent. **No cryptographer has reviewed
+   * it.** With "transport", Artery can hear and see the call. Everyone in a call has to have the same.
+   */
   encryption?: "end-to-end" | "transport";
+  /** Lets in only those whose keys your server vouched for, so that Artery can't put its own in their place. */
+  vouch?: Vouch;
   /** Where Artery is, when this file comes from somewhere else. */
   server?: string;
 }
+
+/** How your server vouches for people's keys. docs/encryption.md has the token. */
+export interface Vouch {
+  /** Your server's public Ed25519 keys, as JWKs. They have to come with your page, and never from Artery. */
+  keys: JsonWebKey[];
+  /** Asks your server to sign for `identity`, which stands for this browser's keys in this call. Gives back the token. */
+  ask: (identity: string) => Promise<string>;
+}
+
+/** Somebody whose keys can't be trusted, and why: `unvouched`, `unproven`, `malformed` or `repeated`. */
+export interface Refusal { id: string; name: string | undefined; reason: string }
 
 /** Something that went wrong, with a `code` that never changes. */
 export class ArteryError extends Error {
@@ -54,13 +72,17 @@ export interface CallEvents {
   can: { can: readonly Right[] };
   speaking: { person: Person; speaking: boolean };
   state: { state: State };
+  /** Somebody came whose keys can't be trusted. `call.refused` also has those who were here before you. */
+  refused: Refusal;
+  /** The safety code is another one, since somebody came or left. */
+  "safety-code": { safetyCode: string };
   /** The browser won't play sound until somebody presses something. Call `call.play()` when they do. */
   silent: Record<string, never>;
   end: { code: string; message: string };
 }
 
 interface SeenTrack { id: string; kind: Kind; muted: boolean }
-interface Seen { device: string; id: string; name?: string; data?: unknown; tracks: SeenTrack[] }
+interface Seen { device: string; id: string; name?: string; data?: unknown; keys?: string; tracks: SeenTrack[] }
 type FromServer =
   | { type: "joined"; device: string; resume: string; can: Right[]; people: Seen[] }
   | { type: "answer"; id: number; sdp: string; tracks: Partial<Record<Kind, string>>; refused: Kind[] }
@@ -71,6 +93,8 @@ type FromServer =
   | { type: "mute"; device: string; track: string; muted: boolean }
   | { type: "can"; can: Right[] }
   | { type: "restart" }
+  | { type: "key"; device: string; number: number; box: string }
+  | { type: "keys-sent"; number: number }
   | { type: "error"; code: string; error: string }
   | { type: "pong" };
 
@@ -80,6 +104,9 @@ const SILENT_FOR = 7000;
 const CONNECT_WITHIN = 8000;
 /** How long media may take to connect before another path is looked for. */
 const MEDIA_WITHIN = 6000;
+/** How long the server may take to pass a new key on, and how long it then travels, before it's used. */
+const KEYS_WITHIN = 2000;
+const KEYS_TRAVEL = 100;
 const RETRY_AFTER = [0, 300, 700, 1500, 3000];
 /** How long to go on trying when nothing answers. */
 const GIVE_UP_AFTER = 120_000;
@@ -154,7 +181,7 @@ class RemotePerson implements Person {
 const sizeOf = (track: RemoteTrack): Size => (isSound(track.kind) ? "large" : (track.chosen ?? sizeFor(track.element)));
 
 /** A section of the connection that receives. It's used again when what it carried ends. */
-interface Seat { transceiver: RTCRtpTransceiver; track: RemoteTrack | undefined }
+interface Seat { readonly number: number; transceiver: RTCRtpTransceiver; track: RemoteTrack | undefined }
 
 /** Your own voice, camera or screen. */
 export class Source {
@@ -270,6 +297,16 @@ export class Call extends EventTarget {
   readonly #timers: ReturnType<typeof setInterval>[] = [];
   readonly #address: string;
   #ending: ArteryError | undefined;
+  /** The encryption between people, or nothing when the app went without it. */
+  #sealing: Sealing | undefined;
+  #safetyCode: string | undefined;
+  readonly #refused = new Map<string, Refusal>();
+  /** Messages wait here for their turn, since looking at keys takes a moment. */
+  #inbox: Promise<void> = Promise.resolve();
+  #turning: Promise<void> | undefined;
+  #isKeyOld = false;
+  #keysSent: ((number: number) => void) | undefined;
+  #lastSeat = 0;
 
   /** @internal Use `join`. */
   constructor(private pass: string, private readonly options: JoinOptions) {
@@ -286,6 +323,17 @@ export class Call extends EventTarget {
   /** What your pass lets you do, which your server can change during the call. */
   get can(): readonly Right[] {
     return this.#can;
+  }
+  /**
+   * Sixty digits that are the same for everybody, if nobody is in between. Two people who read out the same ones can be
+   * sure of it. They change whenever somebody comes or leaves. Nothing with `encryption: "transport"`.
+   */
+  get safetyCode(): string | undefined {
+    return this.#safetyCode;
+  }
+  /** Those here whose keys can't be trusted. They aren't among `people`, aren't played, and get no keys. */
+  get refused(): Refusal[] {
+    return [...this.#refused.values()];
   }
   /** Everyone else who's here. */
   get people(): readonly Person[] {
@@ -347,7 +395,13 @@ export class Call extends EventTarget {
 
   /** @internal */
   async _start(): Promise<void> {
-    await this.#connect({ type: "join", pass: this.pass });
+    if (this.options.encryption !== "transport") await this.#seal();
+    try {
+      await this.#connect(await this.#joining());
+    } catch (error) {
+      this.#sealing?.end();
+      throw error;
+    }
     this.#timers.push(setInterval(() => this.#watch(), 1000), setInterval(() => void this.#listen(), 200));
     addEventListener("pagehide", this.#onPageHide);
     addEventListener("online", this.#onOnline);
@@ -374,11 +428,28 @@ export class Call extends EventTarget {
     if (this.#ending) throw this.#ending;
   }
 
+  /** Makes the keys for this call. Without them there's no call. */
+  async #seal(): Promise<void> {
+    const { iss, call, sub } = this.#claims();
+    if (!iss || !call || !sub) throw new ArteryError("pass-malformed", "The pass can't be read");
+    const place: Place = { app: iss, call, person: sub };
+    this.#sealing = await Sealing.start(place, this.options.vouch?.keys).catch((error: unknown) => {
+      throw new ArteryError("encryption-unsupported", `This browser can't encrypt the call end to end: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
+  /** The first message, with our public keys, and what your server says of them. */
+  async #joining(): Promise<{ type: "join"; pass: string; keys?: string }> {
+    if (!this.#sealing) return { type: "join", pass: this.pass };
+    const voucher = await this.options.vouch?.ask(this.#sealing.identity);
+    return { type: "join", pass: this.pass, keys: (await this.#sealing.ask({ do: "announce", ...(voucher && { voucher }) })) as string };
+  }
+
   readonly #onPageHide = (): void => this.leave();
   readonly #onOnline = (): void => this.#lost();
 
   /** Opens the WebSocket, says the first thing, and waits until it's been let in. */
-  #connect(first: { type: "join"; pass: string } | { type: "resume"; token: string }): Promise<void> {
+  #connect(first: { type: "join"; pass: string; keys?: string } | { type: "resume"; token: string }): Promise<void> {
     return new Promise((done, fail) => {
       const socket = new WebSocket(this.#address);
       this.#socket = socket;
@@ -395,6 +466,16 @@ export class Call extends EventTarget {
         if (this.#socket !== socket) return;
         this.#heardAt = performance.now();
         const message = JSON.parse(data as string) as FromServer;
+        const sealing = this.#sealing;
+        if (!sealing) return take(message);
+        this.#inbox = this.#inbox.then(async () => {
+          const vetted = this.#socket === socket ? await this.#vet(message, sealing) : undefined;
+          if (vetted && this.#socket === socket) take(vetted);
+        }).catch((error: unknown) => {
+          if (this.#state !== "ended") this.#finish("encryption-failed", `The keys couldn't be looked at: ${String(error)}`);
+        });
+      };
+      const take = (message: FromServer): void => {
         if (!isIn) {
           if (message.type === "error") return giveUp(new ArteryError(message.code, message.error));
           if (message.type !== "joined") return;
@@ -410,6 +491,89 @@ export class Call extends EventTarget {
         if (this.#socket === socket) this.#lost();
       };
     });
+  }
+
+  /** Looks at the keys in a message, and lets through only what's about people whose keys are good. */
+  async #vet(message: FromServer, sealing: Sealing): Promise<FromServer | undefined> {
+    switch (message.type) {
+      case "joined": {
+        const here = new Set(message.people.map((seen) => seen.device));
+        for (const person of this.#people.values()) for (const device of person.devices) if (!here.has(device)) await sealing.ask({ do: "forget", device });
+        this.#refused.clear();
+        const people: Seen[] = [];
+        for (const seen of message.people) if (await this.#isGood(seen, sealing)) people.push(seen);
+        await this.#newCompany(sealing);
+        return { ...message, people };
+      }
+      case "join":
+        if (!(await this.#isGood(message.person, sealing))) return undefined;
+        await this.#newCompany(sealing);
+        return message;
+      case "leave":
+        this.#refused.delete(message.device);
+        await sealing.ask({ do: "forget", device: message.device });
+        await this.#newCompany(sealing);
+        return message;
+      case "key":
+        // One that isn't right is as if it hadn't come, and what it locks stays silent.
+        await sealing.ask({ do: "receive", device: message.device, number: message.number, box: message.box }).catch(() => undefined);
+        return undefined;
+      case "keys-sent":
+        this.#keysSent?.(message.number);
+        return undefined;
+      default:
+        return message;
+    }
+  }
+
+  async #isGood(seen: Seen, sealing: Sealing): Promise<boolean> {
+    try {
+      await sealing.ask({ do: "meet", device: seen.device, person: seen.id, keys: seen.keys });
+      return true;
+    } catch (error) {
+      const refusal: Refusal = { id: seen.id, name: seen.name, reason: error instanceof Unsealed ? error.why : "failed" };
+      this.#refused.set(seen.device, refusal);
+      this.#emit("refused", refusal);
+      return false;
+    }
+  }
+
+  /** Whenever somebody comes or leaves, the code is another, and so is the key. */
+  async #newCompany(sealing: Sealing): Promise<void> {
+    const code = (await sealing.ask({ do: "code" })) as string;
+    this.#isKeyOld = true;
+    this.#turning ??= this.#turnKeys(sealing).then(
+      () => {
+        this.#turning = undefined;
+      },
+      // Going on with the old key would let whoever left listen.
+      (error: unknown) => {
+        if (!this.#isOver()) this.#finish("encryption-failed", `A new key couldn't be made: ${String(error)}`);
+      },
+    );
+    if (code === this.#safetyCode) return;
+    this.#safetyCode = code;
+    this.#emit("safety-code", { safetyCode: code });
+  }
+
+  async #turnKeys(sealing: Sealing): Promise<void> {
+    while (this.#isKeyOld && !this.#isOver()) {
+      this.#isKeyOld = false;
+      const { number, boxes } = await sealing.turn();
+      if (boxes.length > 0) {
+        const sent = new Promise<void>((done) => (this.#keysSent = (which) => { if (which === number) done(); }));
+        this.#say({ type: "keys", number, boxes });
+        // Used even if nobody says that it arrived, so that whoever left can't go on listening.
+        await Promise.race([sent, wait(KEYS_WITHIN)]);
+        await wait(KEYS_TRAVEL);
+      }
+      await sealing.ask({ do: "use", number });
+    }
+  }
+
+  /** @internal What went through the encryption, and what it refused, for tests. */
+  _counts(): Promise<unknown> | undefined {
+    return this.#sealing?.ask({ do: "counts" });
   }
 
   #say(message: object): void {
@@ -529,7 +693,10 @@ export class Call extends EventTarget {
   #end(track: RemoteTrack): void {
     const { person } = track;
     person.all.splice(person.all.indexOf(track), 1);
-    if (track.seat) track.seat.track = undefined;
+    if (track.seat) {
+      track.seat.track = undefined;
+      this.#sealing?.seated(track.seat.number, undefined);
+    }
     track.seat = undefined;
     this.#sizes.unobserve(track.element);
     track.element.srcObject = null;
@@ -603,7 +770,9 @@ export class Call extends EventTarget {
         const sendEncodings = SIZES[kind];
         // A screen is mostly text, which has to be sharp more than smooth.
         if (kind === "screen" && !track.contentHint) track.contentHint = "detail";
-        this.#senders.set(kind, peer.addTransceiver(track, { direction: "sendonly", ...(sendEncodings && { sendEncodings }) }));
+        const made = peer.addTransceiver(track, { direction: "sendonly", ...(sendEncodings && { sendEncodings }) });
+        this.#sealing?.lock(made.sender, kind);
+        this.#senders.set(kind, made);
       }
     }
     for (const [kind, sender] of this.#senders) {
@@ -615,7 +784,7 @@ export class Call extends EventTarget {
     if (this.#can.includes("hear")) {
       for (const person of this.#people.values()) for (const track of person.all) if (!track.seat) this.#seat(peer, track);
       // One seat is always there, so that the connection is made before anybody speaks.
-      if (this.#seats.length === 0 && outgoing.length === 0) this.#seats.push({ transceiver: peer.addTransceiver("audio", { direction: "recvonly" }), track: undefined });
+      if (this.#seats.length === 0 && outgoing.length === 0) this.#newSeat(peer, "audio");
     }
     if (this.#seats.length === 0 && this.#senders.size === 0) {
       this.#become("connected");
@@ -661,22 +830,31 @@ export class Call extends EventTarget {
     if (isSound(track.kind) && track.person.id === this.#myId()) return;
     const media = isSound(track.kind) ? "audio" : "video";
     let seat = this.#seats.find((it) => !it.track && it.transceiver.receiver.track.kind === media);
-    if (!seat) {
-      seat = { transceiver: peer.addTransceiver(media, { direction: "recvonly" }), track: undefined };
-      this.#seats.push(seat);
-    }
+    seat ??= this.#newSeat(peer, media);
     seat.track = track;
     track.seat = seat;
+    this.#sealing?.seated(seat.number, { device: track.device, kind: track.kind });
+  }
+
+  #newSeat(peer: RTCPeerConnection, media: "audio" | "video"): Seat {
+    const seat: Seat = { number: ++this.#lastSeat, transceiver: peer.addTransceiver(media, { direction: "recvonly" }), track: undefined };
+    this.#sealing?.open(seat.transceiver.receiver, seat.number);
+    this.#seats.push(seat);
+    return seat;
   }
 
   /** Who we are, as our pass says. It isn't checked here: the server did. */
   #myId(): string | undefined {
+    return this.#claims().sub;
+  }
+
+  #claims(): { iss?: string; call?: string; sub?: string } {
     try {
       const claims = this.pass.split(".")[1]?.replace(/-/g, "+").replace(/_/g, "/") ?? "";
       const bytes = Uint8Array.from(atob(claims), (c) => c.charCodeAt(0));
-      return (JSON.parse(new TextDecoder().decode(bytes)) as { sub?: string }).sub;
+      return JSON.parse(new TextDecoder().decode(bytes)) as { iss?: string; call?: string; sub?: string };
     } catch {
-      return undefined;
+      return {};
     }
   }
 
@@ -791,11 +969,11 @@ export class Call extends EventTarget {
     this.#peer?.close();
     this.#peer = undefined;
     try {
-      await this.#connect({ type: "join", pass: this.pass });
+      await this.#connect(await this.#joining());
     } catch (error) {
       if (!(error instanceof ArteryError) || !STALE.has(error.code) || !this.options.renew) throw error;
       this.pass = await this.options.renew();
-      await this.#connect({ type: "join", pass: this.pass });
+      await this.#connect(await this.#joining());
     }
   }
 
@@ -810,6 +988,7 @@ export class Call extends EventTarget {
     this.#socket = undefined;
     socket?.close(1000);
     this.#peer?.close();
+    this.#sealing?.end();
     for (const source of [this.voice, this.camera, this.screen, this._screenSound]) source._end();
     for (const done of [...this.#answers.values()]) done(undefined);
     for (const person of this.#people.values()) for (const track of [...person.all]) this.#end(track);
@@ -819,11 +998,14 @@ export class Call extends EventTarget {
   }
 }
 
-/** Joins the call that a pass is for. Your server signs the pass. */
+/**
+ * Joins the call that a pass is for. Events wait until you have the call, so listeners that you add right after `await join()`
+ * miss nothing. Your server signs the pass. The call is encrypted end to end, which **no cryptographer
+ * has reviewed**. A browser that can't do that fails with `encryption-unsupported`, and never joins without it by itself.
+ */
 export async function join(pass: string, options: JoinOptions = {}): Promise<Call> {
-  if ((options.encryption ?? "end-to-end") !== "transport") {
-    throw new ArteryError("not-built", 'End-to-end encryption isn\'t built yet. `encryption: "transport"` joins without it, and then Artery can hear the call');
-  }
+  // A word that isn't known must not pass for either.
+  if (options.encryption !== undefined && options.encryption !== "end-to-end" && options.encryption !== "transport") throw new ArteryError("bad-option", "`encryption` is end-to-end or transport");
   const call = new Call(pass, options);
   await call._start();
   call._check();

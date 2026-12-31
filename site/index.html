@@ -11,19 +11,17 @@
 <pre><code>import { join } from
   "https://calls.example.com/artery.js";
 
-const call = await join(pass, {
-  encryption: "transport"
-});
+const call = await join(pass);
 call.addEventListener("track",
   ({ detail }) =&gt; {
     tiles.append(detail.element);
   });
 
 await call.voice.on();</code></pre></div></section>
-<section class="band night" id="private"><div class="in two"><h2>Not even Artery should hear you</h2><div><p>Today a call is encrypted between each browser and Artery, so whoever runs Artery could listen. End-to-end encryption, with post-quantum keys, is being built now, and will be on unless you turn it off.</p><p style="margin-top:16px">No cryptographer has reviewed the design yet. Until one has, don’t rely on it for anything that matters.</p></div></div></section>
+<section class="band night" id="private"><div class="in two"><h2>Not even Artery should hear you</h2><div><p>Calls are encrypted from end to end between the people in them, with post-quantum keys, so that a call recorded today should stay closed to a quantum computer later. A safety code, or your own server’s word, shows whether anybody is in between.</p><p style="margin-top:16px">No cryptographer has reviewed this yet, nor anyone independent the post-quantum code in it. Don’t rely on it for anything that matters.</p></div></div></section>
 <section class="band"><div class="in"><h2>Send once, reach everyone</h2><div class="grid"><div><h3>For small groups</h3><p>Up to about 25 people: a chat, a class, a support line, a watch party, voice in a game.</p></div><div><h3>The right size for each</h3><p>Cameras are sent in two sizes, and each viewer gets the one they need. A picture nobody sees isn’t sent to them.</p></div><div><h3>Yours to dress</h3><p>There are no pages, accounts or calendar. The call looks like the rest of your app.</p></div></div></div></section>
 <section class="band red" id="cost"><div class="in two"><div><h2>A third of the processor, a tenth of the memory</h2><p>What the same calls cost Artery and LiveKit, a well-known open-source call server. 100 people talk in calls of ten.</p><p class="small">Medians of three runs each on one computer, with voice only, against LiveKit 1.14.1, which does more than Artery. Both send about as much over the network. <a href="https://github.com/arenzana/artery/blob/main/docs/comparison.md">How we measured, and how to repeat it</a>.</p></div><div><h3>Processor, of one core</h3><div class="versus"><span>Artery</span><i style="width:34.6%"></i><b>45%</b><span>LiveKit</span><i class="other" style="width:100%"></i><b>130%</b></div><h3>Memory</h3><div class="versus"><span>Artery</span><i style="width:9.4%"></i><b>31 MB</b><span>LiveKit</span><i class="other" style="width:100%"></i><b>331 MB</b></div></div></div></section>
-<section class="band" id="plan"><div class="in two"><div><h2>The plan</h2><p>What’s built has been tested on one computer. What’s left needs other people and other networks.</p></div><ol class="state"><li>Calls with several people, and artery.js <b>Built</b></li><li>Cameras and shared screens <b>Built</b></li><li>HTTP API, webhooks and metrics <b>Built</b></li><li>End-to-end encryption <b class="todo">Next</b></li><li>Tests on real networks, phones and other machines <b class="todo">To do</b></li><li>Reviews of the server and the encryption, then a release <b class="todo">To do</b></li></ol></div></section>
+<section class="band" id="plan"><div class="in two"><div><h2>The plan</h2><p>What’s built has been tested on one computer. What’s left needs other people and other networks.</p></div><ol class="state"><li>Calls with several people, and artery.js <b>Built</b></li><li>Cameras and shared screens <b>Built</b></li><li>HTTP API, webhooks and metrics <b>Built</b></li><li>End-to-end encryption <b>Built, not reviewed</b></li><li>Tests on real networks, phones and other machines <b class="todo">To do</b></li><li>Reviews of the server and the encryption, then a release <b class="todo">To do</b></li></ol></div></section>
 </main>
 <footer><div><p>Artery is written in <a href="https://blood-lang.org">Blood</a>. Its first user will be Blood Diamond, a team chat. <a href="https://github.com/arenzana/artery">The code and documents are on GitHub</a>.</p></div></footer>
 </body></html>

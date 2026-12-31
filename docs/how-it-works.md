@@ -1,8 +1,5 @@
 # How it works
 
-> The end-to-end encryption that this page speaks of [isn't built yet](encryption.md). Until it is, Artery could hear and
-> see calls, though it never keeps or opens them.
-
 ```mermaid
 sequenceDiagram
     participant B as Maya's browser
@@ -64,11 +61,12 @@ again, which takes about six.
 |---|---|---|
 | **Your server** | let anyone into its calls, change what they may do, put them out | touch another app's calls |
 | **A browser with a pass** | join that call as that person, and do what the pass says | change its own pass, or join another call |
-| **Artery** | see who's in a call, and how much each one sends. Hear and see it too, until end-to-end encryption is built | hear or see any of it, once end-to-end encryption is on |
+| **Artery** | see who's in a call, and how much each one sends. If it's taken over, [put its own keys in the place of others'](encryption.md#knowing-its-really-them) where nobody checks | hear or see what it passes on, unless an app turned the encryption off |
 | **The network between** | see that a call is happening, and its size | hear or see any of it |
 
-Media is encrypted between each browser and Artery (DTLS and SRTP, as WebRTC requires), and is to be encrypted once more,
-end to end between the people in the call. [End-to-end encryption](encryption.md) has the details and the limits.
+Media is encrypted between each browser and Artery (DTLS and SRTP, as WebRTC requires), and once more,
+end to end between the people in the call. No cryptographer has reviewed the second. [End-to-end encryption](encryption.md) has the details
+and the limits.
 
 ## When things go wrong
 

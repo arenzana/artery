@@ -1,14 +1,15 @@
 // Runs the code in the documents, as somebody following them would.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { Keyring } from "../client/src/keys.ts";
 import { SECRET, freePort, root, startArtery, until } from "./lib/artery.mjs";
 import { joinBare } from "./lib/bare.mjs";
-import { launchers } from "./lib/browsers.mjs";
+import { startBrowsers } from "./lib/browsers.mjs";
 
 const page = (name) => readFileSync(join(root, "docs", name), "utf8");
 /** The blocks of code of a language on a page. */
@@ -47,7 +48,7 @@ test("the example of getting-started.md lets two windows talk", async () => {
   writeFileSync(join(folder, "index.html"), code("getting-started.md", "html")[0].replace("http://localhost:7880", artery.url));
   const server = spawn(process.execPath, ["server.mjs"], { cwd: folder, stdio: "ignore" });
   ending.push(() => server.kill());
-  const browser = await launchers.chromium();
+  const { chromium: browser } = await startBrowsers(["chromium"]);
   ending.push(() => browser.close());
   const url = `http://localhost:${port}/`;
   await until("the example's server", () => fetch(url).then((r) => r.ok, () => false));
@@ -61,6 +62,17 @@ test("the example of getting-started.md lets two windows talk", async () => {
     await it.waitForSelector("li:has-text('Guest')");
     await it.waitForFunction(() => { const sound = document.querySelector("audio"); return sound && !sound.paused && sound.currentTime > 0.5; });
   }
+});
+
+test("a token signed as encryption.md says vouches for keys, for that person alone", async () => {
+  const { vouch } = await import(`data:text/javascript,${encodeURIComponent(code("encryption.md", "js")[1])}`);
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const place = { app: "demo", call: "kitchen", person: "maya" };
+  const maya = await Keyring.make(place);
+  const leo = await Keyring.make({ ...place, person: "leo" }, [publicKey.export({ format: "jwk" })]);
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" });
+  await assert.rejects(leo.meet("d", "maya", await maya.announce(vouch({ ...place, person: "eve", identity: maya.identity, privateKey: pem }))));
+  await leo.meet("d", "maya", await maya.announce(vouch({ ...place, identity: maya.identity, privateKey: pem })));
 });
 
 test("the example of guides.md knows a webhook of Artery's from another", async () => {

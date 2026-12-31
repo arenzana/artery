@@ -32,18 +32,20 @@ node_test() { node --test --test-timeout=120000 "$@"; }
 [ -d client/node_modules ] || ( cd client && npm ci --ignore-scripts --no-audit --no-fund )
 [ -d test/node_modules ] || ( cd test && npm ci --ignore-scripts --no-audit --no-fund )
 mkdir -p server/build
-beside client sh -c 'cd client && npx tsc -p .'
+beside client sh -c 'cd client && node build.mjs'
 beside server sh -c 'cd server && blood check && blood lint && blood test && blood build artery.main -o build/artery'
 together
 if [ "$what" = soak ]; then exec node test/load.mjs -churn 12m; fi
 beside api node_test test/api.test.mjs
 beside docs node_test test/docs.test.mjs
+beside encryption node_test test/encryption.test.mjs test/browsers.test.mjs
 together
 [ "$what" = all ] || exit 0
 beside calls node_test test/calls.test.mjs
 beside shaky-chromium-webkit env PAIR=chromium-webkit node --test --test-timeout=120000 test/shaky.test.mjs
 beside shaky-firefox-chromium env PAIR=firefox-chromium node --test --test-timeout=120000 test/shaky.test.mjs
 together
+beside sealed node_test test/sealed.test.mjs
 beside ways node_test test/ways.test.mjs
 beside pictures node_test test/pictures.test.mjs
 beside hostile node_test test/hostile.test.mjs

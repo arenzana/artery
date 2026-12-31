@@ -46,6 +46,9 @@ location / {
 }
 ```
 
+**Your own pages**, if they have a content security policy, need `worker-src blob:` for the [encryption](encryption.md#browsers), and Artery's address in
+`connect-src`, as `wss://`.
+
 ## On a private network, such as Tailscale
 
 Everyone in the call has to be on it. Set `MEDIA_ADDRESSES` to the machine's address there, and nothing needs opening to

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { SECRET, freePort, until } from "./lib/artery.mjs";
-import { enter, hears, launchers, openPage, startPages } from "./lib/browsers.mjs";
+import { enter, hears, startBrowsers, openPage, startPages } from "./lib/browsers.mjs";
 
 const docker = (...given) => execFileSync("docker", given, { stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
 const open = {};
@@ -20,7 +20,7 @@ before(async () => {
   url = `http://127.0.0.1:${port}`;
   await until("the container is up", () => fetch(`${url}/up`).then((r) => r.ok, () => false));
   pages = await startPages({ url });
-  [open.chromium, open.webkit] = await Promise.all([launchers.chromium(), launchers.webkit()]);
+  Object.assign(open, await startBrowsers(["chromium", "webkit"]));
 });
 after(async () => {
   await Promise.all([open.chromium?.close(), open.webkit?.close()]);

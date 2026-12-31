@@ -6,6 +6,12 @@ pub const MAX_MESSAGE: u64 = 262_144
 /// The most things one person sends, and the most they receive at once.
 pub const MAX_SENDS: u64 = 8
 pub const MAX_WANTS: u64 = 256
+/// The most keys that go out at once: one for each device in the largest call.
+pub const MAX_BOXES: u64 = 100
+/// The longest public keys of a browser, with what its app's server says of them, and the longest key locked for another.
+/// Artery reads neither.
+const MAX_KEYS: u64 = 6144
+const MAX_BOX: u64 = 2048
 /// The longest name of a media section, which RFC 9143 leaves to browsers, and theirs are short.
 const MAX_MID: u64 = 16
 
@@ -51,14 +57,20 @@ pub struct Sends { pub mid: str, pub kind: Kind, pub muted: bool }
 @derive(Eq, Show)
 pub struct Wants { pub mid: str, pub track: str, pub size: Size = .Large }
 
+/// A key that one browser locked for another device.
+@derive(Eq, Show)
+pub struct Box { pub to: str, pub box: str }
+
 /// What a browser says.
 @derive(Eq, Show)
 pub enum Said {
-    Join { pass: str }
+    /// `keys` are its public ones when the call is encrypted end to end.
+    Join { pass: str, keys: Option<str> }
     Resume { token: str }
     Offer { id: u64, sdp: str, sends: Vec<Sends>, wants: Vec<Wants> }
     Mute { track: str, muted: bool }
     Quality { track: str, size: Size }
+    Keys { number: u64, boxes: Vec<Box> }
     Leave
     Ping
 }
@@ -70,6 +82,14 @@ pub struct Bad { pub why: str }
 fn text_of(c: std.json.Cursor, key: str, most: u64) -> str fails { Bad } {
     let .Ok(.Some(text)) = (try c.opt_str(key)) else { fail Bad { why: "`$key` has to be text" } }
     if text.len() > most { fail Bad { why: "`$key` is too long" } }
+    text
+}
+
+/// Text of the letters that keys are written in, so that it can go into any message as it is.
+fn sealed_of(c: std.json.Cursor, key: str, most: u64) -> str fails { Bad } {
+    let text = text_of(c, key, most)?
+    let is_plain = std.bytes.of_str(text).view_of().all({ b => (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126 })
+    if text.is_empty() || !is_plain { fail Bad { why: "`$key` has letters that keys don't have" } }
     text
 }
 
@@ -123,7 +143,8 @@ pub fn read(text: str) -> Said fails { Bad } {
     let bytes = std.bytes.of_str(text)
     let c = std.json.Cursor.new(bytes)
     match text_of(c, "type", 32)? {
-        "join" => .Join { pass: text_of(c, "pass", artery.passes.MAX_PASS)? }
+        "join" => .Join { pass: text_of(c, "pass", artery.passes.MAX_PASS)?, keys: if has(c, "keys")? { .Some(sealed_of(c, "keys", MAX_KEYS)?) } else { .None } }
+        "keys" => read_keys(c)?
         "resume" => .Resume { token: text_of(c, "token", 64)? }
         "offer" => read_offer(c)?
         "mute" => .Mute { track: text_of(c, "track", 64)?, muted: flag_of(c, "muted")? }
@@ -134,9 +155,28 @@ pub fn read(text: str) -> Said fails { Bad } {
     }
 }
 
+fn has(c: std.json.Cursor, key: str) -> bool fails { Bad } {
+    let .Ok(found) = (try c.opt_str(key)) else { fail Bad { why: "`$key` has to be text" } }
+    found is .Some(_)
+}
+
+fn number_of(c: std.json.Cursor, key: str) -> u64 fails { Bad } {
+    let .Ok(.Some(n)) = (try c.opt_u64(key)) else { fail Bad { why: "`$key` has to be a number" } }
+    if n > 9_007_199_254_740_991 { fail Bad { why: "`$key` is too large" } }
+    n
+}
+
+fn read_keys(c: std.json.Cursor) -> Said fails { Bad } {
+    let boxes: Vec<Box> = []
+    for json in items_of(c, "boxes", MAX_BOXES)? {
+        let item = std.json.Cursor.new(json)
+        boxes.push(Box { to: text_of(item, "to", 64)?, box: sealed_of(item, "box", MAX_BOX)? })
+    }
+    .Keys { number: number_of(c, "number")?, boxes }
+}
+
 fn read_offer(c: std.json.Cursor) -> Said fails { Bad } {
-    let .Ok(.Some(id)) = (try c.opt_u64("id")) else { fail Bad { why: "`id` has to be a number" } }
-    if id > 9_007_199_254_740_991 { fail Bad { why: "`id` is too large" } }
+    let id = number_of(c, "id")?
     let sdp = text_of(c, "sdp", MAX_MESSAGE)?
     let mids: Vec<str> = []
     let sends: Vec<Sends> = []
@@ -171,6 +211,7 @@ pub struct Seen {
     pub person: str
     pub name: Option<str>
     pub data: Option<str>
+    pub keys: Option<str> = .None
     pub tracks: Vec<TrackSeen>
 }
 
@@ -180,7 +221,8 @@ fn q(text: str) -> str { std.json.encode(text) }
 pub fn Seen.text(s: Seen) -> str {
     let name = if s.name is .Some(n) { ",\"name\":${q(n)}" } else { "" }
     let data = if s.data is .Some(d) { ",\"data\":$d" } else { "" }
-    "{\"device\":${q(s.device)},\"id\":${q(s.person)}$name$data,\"tracks\":${std.json.encode(s.tracks)}}"
+    let keys = if s.keys is .Some(k) { ",\"keys\":${q(k)}" } else { "" }
+    "{\"device\":${q(s.device)},\"id\":${q(s.person)}$name$data$keys,\"tracks\":${std.json.encode(s.tracks)}}"
 }
 
 /// Tells a browser to look for a way to us again, since what it sends comes from another address than before.
@@ -205,4 +247,7 @@ pub fn track_ended(device: str, track: str) -> str { "{\"type\":\"untrack\",\"de
 pub fn track_muted(device: str, track: str, muted: bool) -> str { "{\"type\":\"mute\",\"device\":${q(device)},\"track\":${q(track)},\"muted\":$muted}" }
 pub fn rights_changed(can: artery.passes.Rights) -> str { "{\"type\":\"can\",\"can\":${std.json.encode(can.names())}}" }
 pub fn refusal(code: str, words: str) -> str { "{\"type\":\"error\",\"code\":${q(code)},\"error\":${q(words)}}" }
+/// A key from another device, and word that all of somebody's own are on their way.
+pub fn key_sent(from: str, number: u64, box: str) -> str { "{\"type\":\"key\",\"device\":${q(from)},\"number\":$number,\"box\":${q(box)}}" }
+pub fn keys_sent(number: u64) -> str { "{\"type\":\"keys-sent\",\"number\":$number}" }
 pub fn pong() -> str { "{\"type\":\"pong\"}" }
