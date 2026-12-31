@@ -66,11 +66,17 @@ jobs:
         id: image
         run: |
           v=${GITHUB_REF_NAME#v}
-          docker buildx imagetools create -t "$IMAGE:$v" -t "$IMAGE:latest" \
+          # GitHub's registry can fail a copy, or not find for a moment what it has just stored.
+          again() { for wait in 5 15 30 0; do "$@" && return; [ "$wait" = 0 ] || sleep "$wait"; done; return 1; }
+          again docker buildx imagetools create -t "$IMAGE:$v" -t "$IMAGE:latest" \
             --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "index:org.opencontainers.image.version=$v" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
-          digest=$(docker buildx imagetools inspect "$IMAGE:$v" | awk '/^Digest:/ { print $2; exit }')
+          digest=$(again docker buildx imagetools inspect "$IMAGE:$v" | awk '/^Digest:/ && !found { print $2; found = 1 }')
+          [ -n "$digest" ]
           cosign sign --yes "$IMAGE@$digest"
+          # It has said that it signed when the registry kept no signature.
+          again cosign verify "$IMAGE@$digest" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" > /dev/null
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: The release, from CHANGELOG.md
         env: { GH_TOKEN: "${{ github.token }}", DIGEST: "${{ steps.image.outputs.digest }}" }
