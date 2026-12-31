@@ -43,3 +43,21 @@ test "a length that no packet has is an error, and what a slow connection can't 
     for _ in 0..100 { if add_packet(mut tx, big) { added += 1 } }
     assert added == MAX_WAITING / 2002 && tx.len() <= MAX_WAITING
 }
+
+test "a turn takes only so many packets, and the next ones go on where it stopped" {
+    let rx = std.bytes.Bytes.new()
+    for n in 0..600 { rx.push_bytes([0, 1, (n % 256).to_u8()]); rx.push_bytes([0, 0]) }
+    let got: Vec<Vec<u8>> = []
+    let turns: u64 = 0
+    while has_packet(rx) {
+        let (packets, is_good, has_more) = next_packets(mut rx, 256)
+        assert is_good && packets.len() <= 256 && has_more == has_packet(rx)
+        for packet in packets { got.push(packet.clone()) }
+        turns += 1
+    }
+    assert turns == 5 && got.len() == 600 && got[599] == [87u8].to_vec()
+    // One that's too long is still an error after the good ones.
+    rx.push_bytes([0, 1, 7, 0xff, 0xff])
+    let (packets, is_good, _) = next_packets(mut rx, 256)
+    assert packets.len() == 1 && !is_good
+}

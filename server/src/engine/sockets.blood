@@ -18,8 +18,11 @@ const MAX_FROM_ONE: u64 = 100
 /// How often it's worked out how busy this thread is.
 const WINDOW_NS: u64 = 250_000_000
 const READ_BYTES: u64 = 65_536
-/// How many datagrams are read before WebSockets and timers have a turn.
+/// How many datagrams are read before WebSockets and timers have a turn, and how many packets of one TCP connection.
 const TURN: u64 = 256
+/// How many new WebSockets are taken over before that. More of them can wait, but not without end.
+const ARRIVALS_A_TURN: u64 = 32
+pub const MAX_WAITING_TO_JOIN: u64 = 256
 
 /// The tokens of the engine's own. Those of WebSockets count up from 1.
 pub const WAKE: u64 = 0xffff_ffff_ffff_ffff
@@ -70,10 +73,11 @@ pub fn Ports.close(p: Ports) needs { std.sys.Net } {
 /// What a WebSocket that went without a close is said to have ended with.
 const LOST: u16 = 1006
 
+/// A WebSocket whose upgrade was answered, what its browser had sent after it already, and a number for the address it
+/// came from, or 0 when that isn't known.
+pub struct Arrival { pub fd: i32, pub early: Vec<u8>, pub from: u64 }
+
 pub enum Order {
-    /// A WebSocket whose upgrade was answered, what its browser had sent after it already, and a number for the address it
-    /// came from, or 0 when that isn't known.
-    Join { fd: i32, early: Vec<u8>, from: u64 }
     Ask { number: u64, caller: Option<Caller>, ask: Ask }
     Stop
 }
@@ -190,6 +194,8 @@ linear struct Engine {
     ports: Ports
     /// Media over TCP, by number.
     streams: Map<u64, Stream>
+    /// Those with packets left from the turn before.
+    behind: Vec<u64>
     last_stream: u64
     last: u64
     /// How many WebSockets there are from each address.
@@ -266,6 +272,12 @@ fn Engine.obey(mut e: Engine, now: Now, mut poll: std.sys.Poller) needs { std.sy
         }
     }
     e.send_all(mut poll)
+    // Whoever has left needs their connections for media no more, once these have said goodbye.
+    let gone = std.mem.take(mut e.core.gone)
+    if gone.is_empty() { return }
+    let over: Vec<u64> = []
+    e.streams.for_each { n, s => if s.whose is .Some(number) { if gone.contains(number) { over.push(n) } } }
+    for n in over { e.drop_stream(n, mut poll) }
 }
 
 fn send_one(ports: Ports, s: artery.media.Sent) -> bool needs { std.sys.Net } {
@@ -363,23 +375,24 @@ fn Engine.put_back(mut e: Engine, number: u64, move s: Stream, was_open: bool, m
 /// Reads from a connection, and gives the calls each packet as if it had come from the address that stands for it.
 fn Engine.read_stream(mut e: Engine, number: u64, now: Now, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, blood_crypto.Native } {
     let .Some(s) = e.streams.remove(number) else { return }
-    let f = std.os.from_raw(s.fd)
-    let got = try std.sys.Net.recv_upto(f, mut s.rx, READ_BYTES)
-    let _ = std.os.into_raw(move f)
-    let is_open = match got { .Ok(n) => n > 0, .Err(why) => why.kind is .WouldBlock || why.is_interrupted() }
-    let packets: Vec<Vec<u8>> = []
-    loop {
-        match next_packet(mut s.rx) {
-            .Ok(.Some(packet)) => packets.push(packet)
-            .Ok(.None) => break
-            .Err(_) => { is_open = false; break }
-        }
+    let is_open = true
+    // What was left of the turn before comes first, and nothing more is read until that's done.
+    if !has_packet(s.rx) {
+        let f = std.os.from_raw(s.fd)
+        let got = try std.sys.Net.recv_upto(f, mut s.rx, READ_BYTES)
+        let _ = std.os.into_raw(move f)
+        is_open = match got { .Ok(n) => n > 0, .Err(why) => why.kind is .WouldBlock || why.is_interrupted() }
     }
-    if !packets.is_empty() { s.heard = now.mono }
+    let (packets, is_good, has_more) = next_packets(mut s.rx, TURN)
+    is_open = is_open && is_good
+    if is_open && has_more && !e.behind.contains(number) { e.behind.push(number) }
     let newly = false
     for packet in packets {
         let whose = e.core.packet(stand_in(number), packet, now)
+        // Only what's for somebody keeps it open.
+        if whose is .Some(_) { s.heard = now.mono }
         if s.whose is .None && whose is .Some(_) { s.whose = whose; newly = true }
+        if e.core.out.len() >= 64 { e.send_all(mut poll) }
     }
     // Nobody needs many: a browser has one, and one more while it finds a new way. The oldest goes.
     if newly {
@@ -411,10 +424,10 @@ fn Engine.sweep(mut e: Engine, now: Now, mut poll: std.sys.Poller) needs { std.s
 fn read_clock() -> Now needs { std.sys.Clock } { Now { mono: std.sys.Clock.now(), unix: std.num.max(std.sys.Clock.wall().ns, 0).to_u64() } }
 
 /// Runs until it's told to stop, and then says goodbye to everyone.
-pub fn run(move core: Core, ports: Ports, orders: std.sync.Channel<Order>, answers: std.sync.Sink<Answered>, events: std.sync.Sink<Happened>, mut poll: std.sys.Poller)
+pub fn run(move core: Core, ports: Ports, arrivals: std.sync.Channel<Arrival>, orders: std.sync.Channel<Order>, answers: std.sync.Sink<Answered>, events: std.sync.Sink<Happened>, mut poll: std.sys.Poller)
     needs { std.sys.Poll, std.sys.Net, std.sys.Clock, blood_crypto.Native } fails { std.sys.IoError }
 {
-    let e = Engine { core: move core, peers: Map.new(), ports: ports.clone(), streams: Map.new(), last_stream: 0, last: 0, crowds: Map.new() }
+    let e = Engine { core: move core, peers: Map.new(), ports: ports.clone(), streams: Map.new(), behind: [], last_stream: 0, last: 0, crowds: Map.new() }
     let pace = Pace { began: std.sys.Clock.now() }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let buffer = std.bytes.Bytes.with_capacity(artery.media.MAX_DATAGRAM)
@@ -425,23 +438,30 @@ pub fn run(move core: Core, ports: Ports, orders: std.sync.Channel<Order>, answe
     }
     let swept: u64 = 0
     let is_stopping = watched.is_err()
+    let has_more = false
     while !is_stopping {
         ready.clear()
         let before = std.sys.Clock.now()
         // Never less than a millisecond, so that a timer that's stuck can't keep the processor busy.
-        let wait = std.num.max(e.core.due().saturating_sub(before), 1_000_000)
+        let wait = if has_more { 0 } else { std.num.max(e.core.due().saturating_sub(before), 1_000_000) }
         let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait)) ?? 0
         let now = read_clock()
         pace.rested(before, now.mono)
         e.core.busy = pace.busy
         while orders.try_recv() is .Ok(o) {
             match move o {
-                .Join { fd, early, from } => e.welcome(fd, early, from, now, mut poll)
                 .Ask { number, caller, ask } => { let reply = e.core.answer(caller, ask, now); let _ = answers.try_send(Answered { number, reply }) }
                 .Stop => is_stopping = true
             }
             e.obey(now, mut poll)
         }
+        let taken: u64 = 0
+        while taken < ARRIVALS_A_TURN && arrivals.try_recv() is .Ok(a) {
+            taken += 1
+            e.welcome(a.fd, a.early, a.from, now, mut poll)
+            e.obey(now, mut poll)
+        }
+        for number in std.mem.take(mut e.behind) { e.read_stream(number, now, mut poll); e.obey(now, mut poll) }
         for ev in ready {
             if ev.token.raw == WAKE { continue }
             if ev.token.raw == MEDIA || ev.token.raw == MEDIA_V6 { e.read_media(ev.token.raw == MEDIA_V6, mut buffer, now, mut poll) }
@@ -457,10 +477,12 @@ pub fn run(move core: Core, ports: Ports, orders: std.sync.Channel<Order>, answe
         }
         if e.core.due() <= now.mono { e.core.tick(now); e.obey(now, mut poll) }
         if now.mono.saturating_sub(swept) >= 1_000_000_000 { swept = now.mono; e.sweep(now, mut poll); e.obey(now, mut poll) }
+        has_more = taken == ARRIVALS_A_TURN || !e.behind.is_empty()
         // A webhook that finds no room is lost, and the app hears of the gap from the count.
         for h in std.mem.take(mut e.core.happened) { let _ = events.try_send(h.clone()) }
     }
     e.farewell(read_clock(), mut poll)
+    while arrivals.try_recv() is .Ok(a) { std.sys.Net.close_quiet(std.os.from_raw(a.fd)) }
     if watched is .Err(why) { fail why }
 }
 

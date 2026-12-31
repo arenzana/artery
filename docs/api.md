@@ -196,6 +196,7 @@ it, and answers only on a port of its own, without a password.
 | Messages from one browser | 100 at once, then 20 a second |
 | Length of a message | 256 KiB |
 | WebSockets at once | 4096, and 100 from one address |
+| New WebSockets that wait their turn | 256. One more is cut off, as when far more come at once than Artery can look at |
 | How busy Artery may be before it lets nobody new in | three quarters of a processor core |
 
 **When it's full**, `join` gets the refusal `busy`. That's before those in a call notice anything, as one processor core carries

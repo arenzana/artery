@@ -10,7 +10,7 @@ const ANSWER_WITHIN_NS: u64 = 2_000_000_000
 const EVENTS: u64 = 4096
 
 /// Gives the engine its orders from other threads, one question at a time, so that each gets its own answer.
-layer Engine.Live(orders: std.sync.Sink<engine.Order>, answers: std.sync.Channel<engine.Answered>, wake: std.sys.Waker): web.Engine needs { std.sys.Net } {
+layer Engine.Live(arrivals: std.sync.Sink<engine.Arrival>, orders: std.sync.Sink<engine.Order>, answers: std.sync.Channel<engine.Answered>, wake: std.sys.Waker): web.Engine needs { std.sys.Net } {
     let turn: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     fn ask(move caller: Option<engine.Caller>, move a: engine.Ask) -> Option<engine.Reply> {
         turn.with_mutex({ mut last =>
@@ -24,23 +24,25 @@ layer Engine.Live(orders: std.sync.Sink<engine.Order>, answers: std.sync.Channel
             }
         })
     }
+    /// More than the engine keeps up with are cut off, since nobody has seen a pass of theirs yet.
     fn join(fd: i32, early: Vec<u8>, from: u64) {
-        match orders.try_send(.Join { fd, early: early.clone(), from }) {
+        match arrivals.try_send(engine.Arrival { fd, early: early.clone(), from }) {
             .Ok(_) => wake.wake()
             .Err(_) => std.sys.Net.close_quiet(std.os.from_raw(fd))
         }
     }
 }
 
-/// The channels between the threads.
-struct Queues { orders: std.sync.Channel<engine.Order>, answers: std.sync.Channel<engine.Answered>, events: std.sync.Channel<engine.Happened> }
+/// The channels between the threads. Orders are asked one at a time, so they need no bound, and `Stop` always gets through.
+struct Queues { arrivals: std.sync.Channel<engine.Arrival>, orders: std.sync.Channel<engine.Order>, answers: std.sync.Channel<engine.Answered>, events: std.sync.Channel<engine.Happened> }
 
 fn Queues.open() -> Queues {
-    Queues { orders: std.sync.Channel.unbounded<engine.Order>(), answers: std.sync.Channel.new<engine.Answered>(16), events: std.sync.Channel.new<engine.Happened>(EVENTS) }
+    Queues { arrivals: std.sync.Channel.new<engine.Arrival>(engine.MAX_WAITING_TO_JOIN), orders: std.sync.Channel.unbounded<engine.Order>(), answers: std.sync.Channel.new<engine.Answered>(16), events: std.sync.Channel.new<engine.Happened>(EVENTS) }
 }
 
 fn Queues.release(move q: Queues) {
-    let Queues { orders, answers, events } = move q
+    let Queues { arrivals, orders, answers, events } = move q
+    arrivals.release()
     orders.release()
     answers.release()
     events.release()
@@ -60,7 +62,7 @@ fn run_engine(setup: engine.Setup, ports: engine.Ports, q: Queues, wakers: std.s
         defer answers.release()
         defer events.release()
         let core = engine.Core.new(setup)?
-        engine.run(move core, ports, q.orders, answers, events, mut poll)?
+        engine.run(move core, ports, q.arrivals, q.orders, answers, events, mut poll)?
     } catch { _ => { std.sys.Stdio.eprintln("the media port can't be waited on"); wakers.close() } }
 }
 
@@ -129,8 +131,8 @@ fn run(c: config.Config, script: str, signals: std.sys.SignalWatcher) -> bool ne
         let posting = fork { post.run(c.apps, q.events) }
         let calling = fork { run_engine(setup, ports, q, wakers) }
         let waker = wakers.recv() catch { std.sync.ChannelClosed => { calling.join_ok(); q.events.close(); posting.join_ok(); return false } }
-        let orders = q.orders.sink()
-        let served = provide { Engine.Live(orders, q.answers, waker) } { serve_or_say(c, web.Here { script: script.clone() }, signals) }
+        let (arrivals, orders) = (q.arrivals.sink(), q.orders.sink())
+        let served = provide { Engine.Live(arrivals, orders, q.answers, waker) } { serve_or_say(c, web.Here { script: script.clone() }, signals) }
         let _ = q.orders.try_send(.Stop)
         waker.wake()
         calling.join_ok()
@@ -138,6 +140,7 @@ fn run(c: config.Config, script: str, signals: std.sys.SignalWatcher) -> bool ne
         posting.join_ok()
         waker.release()
         orders.release()
+        arrivals.release()
         served
     }
 }

@@ -178,6 +178,8 @@ pub linear struct Core {
     pub todo: Vec<Do>
     pub out: Vec<artery.media.Sent>
     pub happened: Vec<Happened>
+    /// The members who left, for whoever owns their connections over TCP.
+    pub gone: Vec<u64>
     pub counts: Counts
     /// How much of the time the thread is working, in thousandths, as the owner of the sockets has it.
     pub busy: u64
@@ -190,7 +192,7 @@ pub fn Core.new(setup: Setup) -> Core needs { std.sys.Random } fails { std.sys.I
     let certificate = artery.media.Certificate { certificate: setup.certificate.certificate.clone(), key: std.Redacted.new(setup.certificate.key.expose().to_owned()) }
     Core {
         setup: Setup { apps: setup.apps.clone(), addresses: setup.addresses.clone(), tcp: setup.tcp.clone(), certificate }, calls, members: [], links: Vec.new_linear(), places: Map.new(), tokens, sockets: Map.new(), rulings, router: ice.Router.new()
-        last: 0, swept: 0, todo: [], out: [], happened: [], counts: Counts {}, busy: 0
+        last: 0, swept: 0, todo: [], out: [], happened: [], gone: [], counts: Counts {}, busy: 0
     }
 }
 
@@ -679,6 +681,7 @@ fn Core.remove(mut c: Core, number: u64, now: Now) needs { blood_crypto.Native }
     for t in tracks { c.end_track(number, t, now) }
     let last = c.members.len() - 1
     c.places.remove(number)
+    c.gone.push(number)
     if at != last { c.places.insert(c.members[last].number, at) }
     let .Ok(m) = (try c.members.swap_remove(at)) else { return }
     if (try c.links.swap_remove(at)) is .Ok(link) {

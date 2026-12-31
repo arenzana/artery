@@ -50,6 +50,29 @@ fn next_packet(mut rx: std.bytes.Bytes) -> Result<Option<Vec<u8>>, u64> {
     .Ok(.Some(packet))
 }
 
+/// Takes whole packets, though no more than fit in one turn, as thousands of tiny ones come in a single read. Says whether
+/// the connection is still good, and whether more of them wait.
+fn next_packets(mut rx: std.bytes.Bytes, limit: u64) -> (Vec<Vec<u8>>, bool, bool) {
+    let packets: Vec<Vec<u8>> = []
+    for _ in 0..limit {
+        match next_packet(mut rx) {
+            // One that's empty says nothing.
+            .Ok(.Some(packet)) => if !packet.is_empty() { packets.push(packet) }
+            .Ok(.None) => return (packets, true, false)
+            .Err(_) => return (packets, false, false)
+        }
+    }
+    (packets, true, has_packet(rx))
+}
+
+/// Whether there's something to do before more is read.
+fn has_packet(rx: std.bytes.Bytes) -> bool {
+    let bytes = rx.view_of()
+    if bytes.len() < 2 { return false }
+    let size = bytes[0].to_u64() * 256 + bytes[1].to_u64()
+    size > artery.media.MAX_DATAGRAM || bytes.len() >= 2 + size
+}
+
 /// Puts a packet behind what's waiting, unless that's too much already.
 fn add_packet(mut tx: std.bytes.Bytes, packet: [u8]) -> bool {
     if packet.len() > 65_535 || tx.len() + 2 + packet.len() > MAX_WAITING { return false }
