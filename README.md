@@ -1,10 +1,15 @@
-<p align="center"><img src="brand/icon.svg" width="120" alt=""></p>
-
-<h1 align="center">Artery</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo-on-dark.svg">
+    <img src="brand/logo.svg" width="220" alt="Artery">
+  </picture>
+</p>
 
 <p align="center">Voice and video calls for any app, from one small server of your own.</p>
 
-> **Nothing works yet.** This repository holds the design and the icon.
+![A great tree whose red sap reaches seven treehouses, with someone talking in each](brand/treehouses.webp)
+
+> **Nothing works yet.** This repository holds the design and the logo.
 
 Your app decides who may join a call. Artery does the rest: each person sends their voice, camera and screen once, and
 Artery passes them on to everybody else, in the size each one needs.
