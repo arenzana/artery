@@ -211,9 +211,22 @@ it, and answers only on a port of its own, without a password.
 | Time to show a pass, once connected | 10 seconds |
 | Messages from one browser | 100 at once, then 20 a second |
 | Length of a message | 256 KiB |
+| What arrives at once in one browser, with `artery.js` | everything, if `maxPeople` is 32 or less. See below |
 | WebSockets at once | 4096, and 100 from one address |
 | New WebSockets that wait their turn | 256. One more is cut off, as when far more come at once than Artery can look at |
 | How busy Artery may be before it lets nobody new in | three quarters of a processor core |
+
+**In a large call** not everything can arrive at once, since Firefox takes 128 things in one connection. There's always room for
+every voice, and the rest share what `maxPeople` leaves:
+
+| `maxPeople` | Cameras | Screens | Their sound |
+|---|---|---|---|
+| up to 32 | all | all | all |
+| 50 | all | 12 | 12 |
+| 100 | 17 | 4 | 4 |
+
+A camera or a screen that there's no room for has no `track` event, and isn't in `person.tracks`, until one that's there has ended.
+The person and their voice are there all the same. Hidden pictures count too, so `quality` makes no room.
 
 **When it's full**, `join` gets the refusal `busy`. That's before those in a call notice anything, as one processor core carries
 every call. Somebody who turns their camera on later isn't refused, so many cameras at once can still take it past that.

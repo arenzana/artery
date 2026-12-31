@@ -84,7 +84,7 @@ export interface CallEvents {
 interface SeenTrack { id: string; kind: Kind; muted: boolean }
 interface Seen { device: string; id: string; name?: string; data?: unknown; keys?: string; tracks: SeenTrack[] }
 type FromServer =
-  | { type: "joined"; device: string; resume: string; can: Right[]; people: Seen[] }
+  | { type: "joined"; device: string; resume: string; can: Right[]; most: number; people: Seen[] }
   | { type: "answer"; id: number; sdp: string; tracks: Partial<Record<Kind, string>>; refused: Kind[] }
   | { type: "join"; person: Seen }
   | { type: "leave"; device: string }
@@ -123,6 +123,22 @@ const STALE = new Set(["gone", "pass-expired", "removed"]);
 
 /** Up to this many of the screen's own pixels across, the small size of a picture is enough. */
 const SMALL_ENOUGH = 480;
+/** How many things can arrive at once: Firefox takes 128 in one connection, and four of those are for what we send. */
+const PLACES = 124;
+/**
+ * How many of each kind, in a call that this many others can be in. There's a place for every voice, even one that comes last,
+ * and the rest share what's left. Up to 31 others, that's everything they can send.
+ */
+const mostOf = (others: number): Record<Kind, number> => {
+  const left = PLACES - others;
+  if (left >= 3 * others) return { voice: others, camera: others, screen: others, "screen-sound": others };
+  const screens = Math.floor(left / 6);
+  return { voice: others, camera: left - 2 * screens, screen: screens, "screen-sound": screens };
+};
+/** Artery learns where we are from what arrives. Firefox repeats every address of the machine in every part of an offer. */
+const OWN_ADDRESSES = /^a=(candidate:.*|end-of-candidates)\r\n/gm;
+/** What Artery passes on, and `rtx`, which is how a picture's lost packets come again. */
+const CODECS = new Set(["audio/opus", "video/vp8", "video/rtx"]);
 
 /** The two sizes that a picture is sent in. Artery gives each viewer the one they need. */
 const SIZES: Partial<Record<Kind, RTCRtpEncodingParameters[]>> = {
@@ -348,6 +364,7 @@ export class Call extends EventTarget {
   #turning: Promise<void> | undefined;
   #isKeyOld = false;
   #lastSeat = 0;
+  #most = mostOf(0);
   /** How many connections for media there have been, which is the number of this one. */
   #peers = 0;
 
@@ -639,6 +656,7 @@ export class Call extends EventTarget {
     this.#me = message.device;
     this.#resume = message.resume;
     this.#setRights(message.can);
+    this.#most = mostOf(message.most - 1);
     const here = new Set(message.people.map((seen) => seen.device));
     for (const person of [...this.#people.values()]) for (const device of [...person.devices]) if (!here.has(device)) this.#forget(device);
     for (const seen of message.people) {
@@ -670,6 +688,7 @@ export class Call extends EventTarget {
         break;
       case "leave":
         this.#forget(message.device);
+        this.#fillSeats();
         break;
       case "track":
         this.#add(message.device, message.track);
@@ -678,6 +697,7 @@ export class Call extends EventTarget {
       case "untrack": {
         const track = this.#find(message.track);
         if (track) this.#end(track);
+        this.#fillSeats();
         break;
       }
       case "mute": {
@@ -849,7 +869,7 @@ export class Call extends EventTarget {
     }
     // What we want. Your own sound from another of your devices would only be an echo.
     if (this.#can.includes("hear")) {
-      for (const person of this.#people.values()) for (const track of person.all) if (!track.seat) this.#seat(peer, track);
+      for (const person of this.#people.values()) for (const track of person.all) if (this.#canSit(track)) this.#seat(peer, track);
       // One seat is always there, so that the connection is made before anybody speaks.
       if (this.#seats.length === 0 && outgoing.length === 0) this.#newSeat(peer, "audio");
     }
@@ -871,7 +891,7 @@ export class Call extends EventTarget {
       track.told = sizeOf(track);
       return { mid: seat.transceiver.mid, track: track.id, size: track.told };
     });
-    const answer = await this.#ask(id, { type: "offer", id, sdp: peer.localDescription?.sdp, sends, wants });
+    const answer = await this.#ask(id, { type: "offer", id, sdp: peer.localDescription?.sdp.replace(OWN_ADDRESSES, ""), sends, wants });
     if (!answer || this.#peer !== peer) return false;
     await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
     this.#sent = answer.tracks;
@@ -893,8 +913,18 @@ export class Call extends EventTarget {
     });
   }
 
+  /** Whether a track has nowhere to arrive yet, and there's room for one more of its kind. If not, it waits for one to end. */
+  #canSit(track: RemoteTrack): boolean {
+    if (track.seat || (isSound(track.kind) && track.person.id === this.#myId())) return false;
+    return this.#seats.filter((it) => it.track?.kind === track.kind).length < this.#most[track.kind];
+  }
+
+  /** Lets those in who waited for a track to end. */
+  #fillSeats(): void {
+    if (this.#can.includes("hear") && [...this.#people.values()].some((person) => person.all.some((track) => this.#canSit(track)))) this.#catchUp();
+  }
+
   #seat(peer: RTCPeerConnection, track: RemoteTrack): void {
-    if (isSound(track.kind) && track.person.id === this.#myId()) return;
     const media = isSound(track.kind) ? "audio" : "video";
     let seat = this.#seats.find((it) => !it.track && it.transceiver.receiver.track.kind === media);
     seat ??= this.#newSeat(peer, media);
@@ -904,7 +934,11 @@ export class Call extends EventTarget {
   }
 
   #newSeat(peer: RTCPeerConnection, media: "audio" | "video"): Seat {
-    const seat: Seat = { number: ++this.#lastSeat, transceiver: peer.addTransceiver(media, { direction: "recvonly" }), track: undefined };
+    const transceiver = peer.addTransceiver(media, { direction: "recvonly" });
+    // Artery passes on nothing else, and what browsers list besides would make the offer of a large call too long for it.
+    const codecs = RTCRtpReceiver.getCapabilities(media)?.codecs.filter((codec) => CODECS.has(codec.mimeType.toLowerCase()));
+    if (codecs?.length) transceiver.setCodecPreferences(codecs);
+    const seat: Seat = { number: ++this.#lastSeat, transceiver, track: undefined };
     this.#sealing?.open(seat.transceiver.receiver, seat.number, this.#peers);
     this.#seats.push(seat);
     return seat;

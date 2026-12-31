@@ -7,7 +7,7 @@ import { createSocket } from "node:dgram";
 import { connect } from "node:net";
 import { after, before, test } from "node:test";
 import { promisify } from "node:util";
-import { joinBare } from "./lib/bare.mjs";
+import { joinBare, sdpOf } from "./lib/bare.mjs";
 import { chances } from "./lib/network.mjs";
 import { OTHER, SECRET, pass, sign, sleep, startArtery, until } from "./lib/artery.mjs";
 
@@ -284,7 +284,7 @@ test("a crowd of silent TCP connections to the media port makes room for new one
 /** Somebody who joined, and their connection for media over TCP, which Artery knows is theirs. */
 async function withLine(t, call, person) {
   const it = await joinBare(artery, pass(call, person));
-  const sdp = ["v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0", "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=rtcp:9 IN IP4 0.0.0.0", "a=ice-ufrag:abcd", "a=ice-pwd:abcdefghijklmnopqrstuvwx", `a=fingerprint:sha-256 ${Array(32).fill("AB").join(":")}`, "a=setup:actpass", "a=mid:0", "a=recvonly", "a=rtcp-mux", "a=rtpmap:111 opus/48000/2", ""].join("\r\n");
+  const sdp = sdpOf([["audio", "recvonly"]]);
   it.say({ type: "offer", id: 1, sdp, sends: [], wants: [{ mid: "0", track: "" }] });
   const answer = await it.next(["answer", "error"]);
   const [, name] = answer.sdp.match(/a=ice-ufrag:(\S+)/);

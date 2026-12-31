@@ -1,7 +1,8 @@
 // Calls between real browsers. Each person's voice is a tone of its own, and what the others hear is measured.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { pass, sleep, startArtery, until } from "./lib/artery.mjs";
+import { SECRET, pass, sleep, startArtery, until } from "./lib/artery.mjs";
+import { joinBare, sdpOf } from "./lib/bare.mjs";
 import { enter, events, hears, hearsNothingOf, isTone, startBrowsers, listen, openPage, startPages, state } from "./lib/browsers.mjs";
 
 const tone = (i) => 400 + i * 230;
@@ -384,3 +385,39 @@ test("a new pass that comes after leaving brings nobody back", async () => {
   assert.deepEqual([connections, await state(page)], [3, "ended"]);
   await leaveAll([page]);
 });
+
+for (const kind of ["chromium", "webkit", "firefox"]) {
+  test(`in the largest call, with everything on, ${kind} has every voice and as much of the rest as fits`, async (t) => {
+    const large = await startArtery({ apps: [{ key: "demo", secret: SECRET, maxPeople: 100 }] });
+    t.after(() => large.stop());
+    const sends = ["screen-sound", "camera", "screen", "voice"];
+    const crowd = new Map();
+    for (let i = 0; i < 99; i++) {
+      const it = await joinBare(large, pass("large", `p${i}`));
+      it.say({ type: "offer", id: 1, sdp: sdpOf(["audio", "video", "video", "audio"].map((media) => [media, "sendonly"])), sends: sends.map((track, mid) => ({ mid: String(mid), track, muted: true })), wants: [] });
+      const answer = await it.next(["answer", "error"]);
+      assert.equal(answer.type, "answer", JSON.stringify(answer));
+      crowd.set(`p${i}`, it);
+    }
+    t.after(() => { for (const it of crowd.values()) it.close(); });
+    const page = await openPage(open[kind], pages, { server: large.url });
+    await enter(page, "large", "maya", { options: { encryption: "transport" } });
+    const seen = () => page.evaluate(() => {
+      const tracks = call.people.flatMap((person) => person.tracks.map((track) => ({ kind: track.kind, person: person.id })));
+      const count = (kind) => tracks.filter((track) => track.kind === kind).length;
+      return { people: call.people.length, voices: count("voice"), cameras: count("camera"), screens: count("screen"), sounds: count("screen-sound"), first: tracks.find((track) => track.kind === "camera")?.person };
+    });
+    // A track that Artery's answer has no section for would never be seen, whatever `people` says.
+    const isAnswered = () => page.evaluate(() => { const parts = window.peers.at(-1).remoteDescription.sdp.split(/^m=/m).slice(1); return [window.peers.length, parts.length, parts.filter((part) => /^\w+ 0 /.test(part)).length]; });
+    let last;
+    const has = (expected) =>
+      until("", async () => { last = await seen(); return Object.entries(expected).every(([name, n]) => last[name] === n); }, 20_000)
+        .catch(async () => assert.fail(`${JSON.stringify(last)} ${JSON.stringify(await events(page, "end"))} ${page.errors}`));
+    await has({ people: 99, voices: 99, cameras: 17, screens: 4, sounds: 4 });
+    // Somebody who was seen goes, and there's room for the next.
+    crowd.get(last.first).close();
+    await has({ people: 98, voices: 98, cameras: 17, screens: 4, sounds: 4 });
+    assert.deepEqual([await isAnswered(), await events(page, "end")], [[1, 124, 0], []]);
+    await page.context().close();
+  });
+}
