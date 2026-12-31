@@ -35,8 +35,8 @@ A JWT, signed by your server with your app's secret, HS256.
 ```
 
 - **`iss`**, **`call`** and **`sub`** are required: your app's key, and the ids of the call and the person.
-- **`iat`**, when it was signed, is required, since putting somebody out refuses the passes signed before. It may be up
-  to a minute ahead of Artery's clock.
+- **`iat`**, when it was signed, is required, since [what you say about somebody](#from-your-server) counts against the
+  passes from before. It may be up to a minute ahead of Artery's clock.
 - **`exp`** is required, at most 10 minutes after `iat`. It limits when the pass can be used to join, not how long the
   call lasts.
 - **`can`** is what the person may do. Left out, it's all four. `["hear"]` alone is a listener, and `[]` can only be there.
@@ -112,11 +112,27 @@ With `Authorization: Bearer {secret}` and `/v1/apps/{key}` before each path. Esc
 | `GET /calls/{call}` | `{"call", "began", "people": [{"person", "name", "device", "joined", "can", "tracks": [{"kind", "muted"}]}]}`, one for each device |
 | `DELETE /calls/{call}` | ends it for everyone: 204. It begins again if somebody with a good pass joins |
 | `PATCH /calls/{call}/people/{person}` | `{"can": [...]}` changes what they may do, at once, on all their devices, and answers the same |
-| `DELETE /calls/{call}/people/{person}` | puts them out on all their devices, and refuses the passes signed up to now, even if they aren't there: 204 |
+| `DELETE /calls/{call}/people/{person}` | puts them out on all their devices, and refuses their passes, even if they aren't there: 204 |
+| `DELETE /calls/{call}/people/{person}/ruling` | forgets what the two above said, so that their passes count as they're signed: 204, also if there was nothing |
 
-What `PATCH` said also holds if they come back with a pass from before it. A pass signed later says anew. Both are
-forgotten when Artery restarts, so **a pass of somebody you've just put out works again if Artery restarts within its few
-minutes**.
+**What `PATCH` and `DELETE` say about somebody wins over every pass signed before it**, and over those signed in the ten minutes
+after, since the clock of the server that signed one may have been ahead. That's so even when `PATCH` answers 404, as they may
+be on their way back.
+
+**To let somebody back in**, forget what you said, and then sign them a new pass:
+
+```js
+await fetch(`${artery}/v1/apps/${key}/calls/${encodeURIComponent(call)}/people/${encodeURIComponent(person)}/ruling`, {
+  method: "DELETE",
+  headers: { Authorization: `Bearer ${secret}` },
+});
+```
+
+Until it expires, a pass that they still have from before works again too. Without that request, a new pass works ten minutes later. To give rights back to somebody in the call, `PATCH`
+again.
+
+All of this is forgotten when Artery restarts, so **a pass of somebody you've just put out works again if Artery restarts within
+its few minutes**.
 
 A refusal is `{"error": "…", "code": "…"}`: words for a person, and a code that never changes.
 

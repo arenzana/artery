@@ -89,6 +89,8 @@ test("each thing that can't be asked is refused", async () => {
   await refused(await artery.api("GET", "/calls/%FF"), 400, "bad-call");
   for (const id of ["a/b", "a\\b", "a.", "a ", "..", "a\nb", ""]) assert.equal((await joinBare(artery, pass(id, "maya")).catch((e) => e)).code, "pass-invalid", id);
   await refused(await artery.api("DELETE", `/calls/refusals/people/${"x".repeat(129)}`), 400, "bad-person");
+  await refused(await artery.api("DELETE", `/calls/refusals/people/${"x".repeat(129)}/ruling`), 400, "bad-person");
+  await refused(await artery.api("DELETE", "/calls/refusals/people/leo/ruling", { secret: OTHER }), 401, "unauthorized");
   for (const body of ["", "null", "{}", '{"can":null}', '{"can":["fly"]}', '{"can":"hear"}', '{"can":["hear"],"more":1}', '{"can":["hear"]', '{"can":["hear"],"can":[]}', "[".repeat(3000)]) {
     await refused(await artery.api("PATCH", "/calls/refusals/people/maya", { body }), 400, "bad-rights");
   }
@@ -98,11 +100,16 @@ test("each thing that can't be asked is refused", async () => {
   await refused(await artery.api("POST", "/calls"), 404, "not-found");
 });
 
-test("a person who isn't there yet can be kept out, and a newer pass lets them in", async () => {
+test("a person who isn't there yet can be kept out, and let in again", async () => {
   const early = pass("closed", "eve");
   assert.equal((await artery.api("DELETE", "/calls/closed/people/eve")).status, 204);
   assert.equal((await joinBare(artery, early).catch((e) => e)).code, "removed");
-  await sleep(1100);
+  // A clock that's ahead makes a pass from before look newer.
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal((await joinBare(artery, pass("closed", "eve", { iat: now + 55, exp: now + 300 })).catch((e) => e)).code, "removed");
+  assert.equal((await artery.api("DELETE", "/calls/closed/people/eve/ruling", { key: "other", secret: OTHER })).status, 204);
+  assert.equal((await joinBare(artery, pass("closed", "eve")).catch((e) => e)).code, "removed");
+  assert.equal((await artery.api("DELETE", "/calls/closed/people/eve/ruling")).status, 204);
   (await joinBare(artery, pass("closed", "eve"))).close();
 });
 

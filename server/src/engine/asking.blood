@@ -8,6 +8,8 @@ pub enum Ask {
     End { call: str }
     Change { call: str, person: str, can: artery.passes.Rights }
     Remove { call: str, person: str }
+    /// Takes back what was said about somebody, so that their passes count as they're signed.
+    Forget { call: str, person: str }
     /// How much there is of everything, with nobody named.
     Totals
 }
@@ -56,8 +58,9 @@ pub fn Core.answer(mut c: Core, caller: Option<Caller>, ask: Ask, now: Now) -> R
         }
         .Change { call, person, can } => {
             let numbers = c.devices_of(key_of(app, call), person)
-            if numbers.is_empty() { return gone("no-person", "They aren't in that call") }
+            // It counts for somebody who's just away, too, as they may come back with a pass that says otherwise.
             c.rule(app, call, person, now, .Some(can))
+            if numbers.is_empty() { return gone("no-person", "They aren't in that call") }
             for n in numbers { c.allow(n, can, now) }
             Reply { status: 200, body: "{\"can\":${std.json.encode(can.names())}}" }
         }
@@ -66,6 +69,10 @@ pub fn Core.answer(mut c: Core, caller: Option<Caller>, ask: Ask, now: Now) -> R
             let numbers = c.devices_of(key_of(app, call), person)
             c.rule(app, call, person, now, .None)
             for n in numbers { c.expel(n, "removed", "They were put out of the call", artery.protocol.CLOSE_REMOVED, now) }
+            Reply { status: 204, body: "" }
+        }
+        .Forget { call, person } => {
+            let _ = c.rulings.remove(person_key(app, call, person))
             Reply { status: 204, body: "" }
         }
         .Totals => Reply { status: 200, body: c.totals() }

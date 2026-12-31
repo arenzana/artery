@@ -12,6 +12,7 @@ const CALL: u32 = 5
 const END: u32 = 6
 const CHANGE: u32 = 7
 const REMOVE: u32 = 8
+const FORGET: u32 = 9
 
 /// Asks the engine, from a worker's thread.
 pub shareable service Engine {
@@ -43,12 +44,13 @@ fn asked(id: u32, req: http.Request) -> http.Response needs { Engine } {
     let call = id_at(req, 1)
     let person = id_at(req, 2)
     if id != CALLS && !artery.passes.is_id(call) { return refusal(400, "bad-call", "That can't be the id of a call") }
-    if (id == CHANGE || id == REMOVE) && !artery.passes.is_id(person) { return refusal(400, "bad-person", "That can't be the id of a person") }
+    if (id == CHANGE || id == REMOVE || id == FORGET) && !artery.passes.is_id(person) { return refusal(400, "bad-person", "That can't be the id of a person") }
     let ask = match id {
         CALLS => artery.engine.Ask.Calls
         CALL => artery.engine.Ask.Call { call }
         END => artery.engine.Ask.End { call }
         REMOVE => artery.engine.Ask.Remove { call, person }
+        FORGET => artery.engine.Ask.Forget { call, person }
         _ => {
             if !is_json(req) { return refusal(415, "not-json", "The body has to be application/json") }
             let .Some(can) = rights_in(req.body_bytes()) else { return refusal(400, "bad-rights", "The body has to be {\"can\": [...]}, with hear, voice, camera and screen") }
@@ -116,6 +118,7 @@ pub layer Exchange.Server(here: Here): http.Exchange needs { http.WorkerHandler,
         b.add_with_plan(.Delete, "/v1/apps/{key}/calls/{call}", END, .Worker { max_bytes: .Some(0) })?
         b.add_with_plan(.Patch, "/v1/apps/{key}/calls/{call}/people/{person}", CHANGE, .Worker { max_bytes: .Some(MAX_BODY) })?
         b.add_with_plan(.Delete, "/v1/apps/{key}/calls/{call}/people/{person}", REMOVE, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Delete, "/v1/apps/{key}/calls/{call}/people/{person}/ruling", FORGET, .Worker { max_bytes: .Some(0) })?
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == JOIN { return upgraded(req) }
