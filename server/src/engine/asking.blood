@@ -1,0 +1,128 @@
+/// What an app's server asks about its calls, and has done to them. Every answer is about the app that asks: another's
+/// calls are as if they weren't there.
+namespace artery.engine
+
+pub enum Ask {
+    Calls
+    Call { call: str }
+    End { call: str }
+    Change { call: str, person: str, can: artery.passes.Rights }
+    Remove { call: str, person: str }
+    /// How much there is of everything, with nobody named.
+    Totals
+}
+
+/// Who says they're asking.
+pub struct Caller { pub key: str, pub secret: std.Redacted<str> }
+
+pub struct Reply { pub status: u16, pub body: str }
+
+fn q(text: str) -> str { std.json.encode(text) }
+
+fn gone(code: str, words: str) -> Reply { Reply { status: 404, body: "{\"error\":${q(words)},\"code\":${q(code)}}" } }
+
+/// A time as the API writes it.
+pub fn when(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+/// The app that a caller is, by its key and one of its secrets.
+fn Core.app_of(c: Core, caller: Caller) -> Option<u64> needs { blood_crypto.Native } {
+    let at = c.setup.apps.find_index({ a => a.key == caller.key }) ?? return .None
+    let app: view artery.passes.App = c.setup.apps[at]
+    let given = std.bytes.of_str(caller.secret.expose())
+    let is_new = blood_crypto.constant_time_eq(std.bytes.of_str(app.secret.expose()), given)
+    let is_old = if app.old_secret is .Some(old) { blood_crypto.constant_time_eq(std.bytes.of_str(old.expose()), given) } else { false }
+    if is_new || is_old { .Some(at) } else { .None }
+}
+
+/// Answers whoever asks, or refuses them. Only the totals are for anyone, and only the metrics port asks for them.
+pub fn Core.answer(mut c: Core, caller: Option<Caller>, ask: Ask, now: Now) -> Reply needs { blood_crypto.Native } {
+    if ask is .Totals { return Reply { status: 200, body: c.totals() } }
+    let found = if caller is .Some(who) { c.app_of(who) } else { Option<u64>.None }
+    let .Some(app) = found else { return Reply { status: 401, body: "{\"error\":\"The key or the secret isn't right\",\"code\":\"unauthorized\"}" } }
+    match ask {
+        .Calls => {
+            let texts: Vec<str> = []
+            for call in c.calls.values_view() {
+                if call.app == app { texts.push("{\"call\":${q(call.id)},\"began\":\"${when(call.began)}\",\"people\":${c.people_in(call)}}") }
+            }
+            Reply { status: 200, body: "{\"calls\":[${std.text.join(texts, ",")}]}" }
+        }
+        .Call { call } => c.describe(key_of(app, call))
+        .End { call } => {
+            let key = key_of(app, call)
+            let numbers = if c.calls.get_view_str(key) is .Some(found) { found.members.clone() } else { return gone("no-call", "Nobody is in that call") }
+            for n in numbers { c.expel(n, "ended", "The call was ended", artery.protocol.CLOSE_REMOVED, now) }
+            Reply { status: 204, body: "" }
+        }
+        .Change { call, person, can } => {
+            let numbers = c.devices_of(key_of(app, call), person)
+            if numbers.is_empty() { return gone("no-person", "They aren't in that call") }
+            c.rule(app, call, person, now, .Some(can))
+            for n in numbers { c.allow(n, can, now) }
+            Reply { status: 200, body: "{\"can\":${std.json.encode(can.names())}}" }
+        }
+        // Their passes are refused whether they're in it or not, since they may have one and not have come yet.
+        .Remove { call, person } => {
+            let numbers = c.devices_of(key_of(app, call), person)
+            c.rule(app, call, person, now, .None)
+            for n in numbers { c.expel(n, "removed", "They were put out of the call", artery.protocol.CLOSE_REMOVED, now) }
+            Reply { status: 204, body: "" }
+        }
+        .Totals => Reply { status: 200, body: c.totals() }
+    }
+}
+
+/// How many people a call has, however many devices each is on.
+fn Core.people_in(c: Core, call: Call) -> u64 {
+    let names: Vec<str> = []
+    for n in call.members { if c.places.get_cloned(n) is .Some(at) { if !names.contains(c.members[at].pass.person) { names.push(c.members[at].pass.person.clone()) } } }
+    names.len()
+}
+
+fn Core.describe(c: Core, key: str) -> Reply {
+    let .Some(call) = c.calls.get_view_str(key) else { return gone("no-call", "Nobody is in that call") }
+    let texts: Vec<str> = []
+    for n in call.members {
+        let .Some(at) = c.places.get_cloned(n) else { continue }
+        let m: view Member = c.members[at]
+        let tracks: Vec<str> = []
+        for t in m.tracks { tracks.push("{\"kind\":${q(t.kind.name())},\"muted\":${t.muted}}") }
+        let name = if m.pass.name is .Some(it) { ",\"name\":${q(it)}" } else { "" }
+        texts.push("{\"person\":${q(m.pass.person)}$name,\"device\":${q(m.device)},\"joined\":\"${when(m.joined)}\",\"can\":${std.json.encode(m.can.names())},\"tracks\":[${std.text.join(tracks, ",")}]}")
+    }
+    Reply { status: 200, body: "{\"call\":${q(call.id)},\"began\":\"${when(call.began)}\",\"people\":[${std.text.join(texts, ",")}]}" }
+}
+
+/// Remembers what the app said about somebody, for as long as a pass from before could still be good.
+fn Core.rule(mut c: Core, app: u64, call: str, person: str, now: Now, can: Option<artery.passes.Rights>) {
+    let key = person_key(app, call, person)
+    let (second, until) = (now.seconds(), now.seconds() + REMEMBER_S)
+    let old = c.rulings.remove(key)
+    let removed_at: Option<i64> = if can is .None { .Some(second) } else if old is .Some(r) { r.removed_at } else { .None }
+    c.rulings.insert(key, Ruling { until, removed_at, can, can_at: second })
+}
+
+/// Changes what one device may do, and ends what it may no longer send.
+fn Core.allow(mut c: Core, number: u64, can: artery.passes.Rights, now: Now) {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    if c.members[at].can == can { return }
+    c.members[at].can = can
+    let ended = [t.number for t in c.members[at].tracks if !t.kind.is_allowed(can)]
+    for t in ended { c.end_track(number, t, now) }
+    let (call, socket) = (c.members[at].call.clone(), c.members[at].socket)
+    c.connect(call)
+    c.say(socket, artery.protocol.rights_changed(can))
+}
+
+/// The counts, as Prometheus reads them.
+fn Core.totals(c: Core) -> str {
+    let (calls, people, tracks) = c.sizes()
+    let n = c.counts
+    let lines: Vec<str> = []
+    for (name, kind, value) in [
+        ("calls", "gauge", calls), ("people", "gauge", people), ("tracks", "gauge", tracks), ("busy_thousandths", "gauge", c.busy), ("joins_total", "counter", n.joins), ("refusals_total", "counter", n.refusals)
+        ("packets_received_total", "counter", n.packets_in), ("bytes_received_total", "counter", n.bytes_in), ("packets_sent_total", "counter", n.packets_out)
+        ("bytes_sent_total", "counter", n.bytes_out), ("packets_unsent_total", "counter", n.unsent), ("packets_from_strangers_total", "counter", n.strangers)
+    ] { lines.push("# TYPE artery_$name $kind\nartery_$name $value\n") }
+    std.text.join(lines, "")
+}

@@ -1,0 +1,161 @@
+namespace artery
+
+/// How many of an app's requests are answered at once.
+const WORKERS: u64 = 2
+/// How long what's being answered has to finish once the server is told to stop.
+const DRAIN_MS: u64 = 2000
+/// How long the engine has to answer a request. It takes microseconds, unless something is badly wrong.
+const ANSWER_WITHIN_NS: u64 = 2_000_000_000
+/// How many webhooks can wait to be sent.
+const EVENTS: u64 = 4096
+
+/// Gives the engine its orders from other threads, one question at a time, so that each gets its own answer.
+layer Engine.Live(orders: std.sync.Sink<engine.Order>, answers: std.sync.Channel<engine.Answered>, wake: std.sys.Waker): web.Engine needs { std.sys.Net } {
+    let turn: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn ask(move caller: Option<engine.Caller>, move a: engine.Ask) -> Option<engine.Reply> {
+        turn.with_mutex({ mut last =>
+            last += 1
+            if orders.try_send(.Ask { number: last, caller: move caller, ask: move a }) is .Err(_) { return .None }
+            wake.wake()
+            // One that came too late for the question before is passed over.
+            loop {
+                let .Ok(answered) = answers.recv_timeout(ANSWER_WITHIN_NS) else { return .None }
+                if answered.number == last { return .Some(answered.reply) }
+            }
+        })
+    }
+    fn join(fd: i32, early: Vec<u8>, from: u64) {
+        match orders.try_send(.Join { fd, early: early.clone(), from }) {
+            .Ok(_) => wake.wake()
+            .Err(_) => std.sys.Net.close_quiet(std.os.from_raw(fd))
+        }
+    }
+}
+
+/// The channels between the threads.
+struct Queues { orders: std.sync.Channel<engine.Order>, answers: std.sync.Channel<engine.Answered>, events: std.sync.Channel<engine.Happened> }
+
+fn Queues.open() -> Queues {
+    Queues { orders: std.sync.Channel.unbounded<engine.Order>(), answers: std.sync.Channel.new<engine.Answered>(16), events: std.sync.Channel.new<engine.Happened>(EVENTS) }
+}
+
+fn Queues.release(move q: Queues) {
+    let Queues { orders, answers, events } = move q
+    orders.release()
+    answers.release()
+    events.release()
+}
+
+/// Runs the calls until told to stop. What wakes this thread is on `wakers` first, or nothing when it can't run.
+fn run_engine(setup: engine.Setup, ports: engine.Ports, q: Queues, wakers: std.sync.Channel<std.sys.Waker>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, blood_crypto.Native } {
+    try {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let waker = poll.waker(std.sys.Token { raw: engine.WAKE })?
+        match wakers.try_send(move waker) {
+            .Ok(_) => ()
+            .Err(.Closed { item }) | .Err(.Full { item }) => (move item).release()
+        }
+        let (answers, events) = (q.answers.sink(), q.events.sink())
+        defer answers.release()
+        defer events.release()
+        let core = engine.Core.new(setup)?
+        engine.run(move core, ports, q.orders, answers, events, mut poll)?
+    } catch { _ => { std.sys.Stdio.eprintln("the media port can't be waited on"); wakers.close() } }
+}
+
+/// Answers the counts on a port of their own. What stops it is on `handles` first, or nothing when it can't run.
+fn serve_metrics(port: u16, limits: http.Config, handles: std.sync.Channel<http.ServerHandle>) needs { web.Engine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let bound = try http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port, config: limits, drain_ms: DRAIN_MS })
+    let .Ok((srv, handle)) = move bound else { std.sys.Stdio.eprintln("port $port can't be listened on"); handles.close(); return }
+    if handles.try_send(move handle) is .Err(.Closed { item }) | .Err(.Full { item }) { (move item).release() }
+    provide { http.WorkerLane.None, web.Exchange.Metrics, http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+        try { (move srv).run()? } catch { _ => std.sys.Stdio.eprintln("the metrics port failed") }
+    }
+}
+
+/// Answers browsers and apps until told to stop.
+fn serve(c: config.Config, here: web.Here, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Host, std.tasks.Tasks, web.Engine } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let limits = http.Config { max_body: web.MAX_BODY, idle_ms: 30_000, read_progress_ms: 10_000 }
+    let workers = http.WorkerPool.new(http.WorkerConfig { workers: WORKERS })?
+    defer workers.release()
+    let handles = std.sync.Channel.new<http.ServerHandle>(1)
+    defer handles.close_drain({ move h => h.release() })
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: c.port, config: limits, drain_ms: DRAIN_MS })?
+    defer handle.release()
+    let served = false
+    provide { web.WorkerHandler.Server, http.SseHub.None } {
+        scope {
+            let working = fork { workers.run() }
+            let counting = fork { serve_metrics(c.metrics_port, limits, handles) }
+            let heard: Option<http.ServerHandle> = try handles.recv()
+            if move heard is .Some(metrics) {
+                provide { http.WorkerLane.FromPool(workers), web.Exchange.Server(here), http.Ticker.None, http.PipeLane.None } {
+                    std.sys.Stdio.eprintln("listening on port ${c.port}, and for media on ${c.media_port}")
+                    try { (move srv).run_on_signals(signals)?; served = true } catch { _ => std.sys.Stdio.eprintln("port ${c.port} failed") }
+                }
+                metrics.shutdown()
+                metrics.release()
+            } else { (move srv).close() }
+            workers.close()
+            working.join_ok()
+            counting.join_ok()
+        }
+    }
+    served
+}
+
+fn serve_or_say(c: config.Config, here: web.Here, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Host, std.tasks.Tasks, web.Engine } {
+    serve(c, here, signals) catch { _ => { std.sys.Stdio.eprintln("port ${c.port} can't be listened on"); false } }
+}
+
+fn quiet(move signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    (move signals).close() catch { _ => std.sys.Stdio.eprintln("the signals couldn't be let go of") }
+}
+
+/// Runs every thread until the server is told to stop.
+fn run(c: config.Config, script: str, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Host, std.tasks.Tasks, blood_crypto.Native, http.Client } {
+    let opened: Option<engine.Ports> = try engine.Ports.open(c.media_port, c.tcp_port, c.addresses.any({ a => a.is_v6() }))
+    let .Some(ports) = move opened else { std.sys.Stdio.eprintln("port ${c.media_port} can't be listened on for media, over UDP or TCP"); return false }
+    let made: Option<engine.Setup> = try {
+        engine.Setup { apps: c.apps.clone(), addresses: c.addresses.clone(), tcp: c.tcp.clone(), certificate: artery.media.new_certificate()? }
+    }
+    let .Some(setup) = made else { ports.close(); std.sys.Stdio.eprintln("the crypto library can't be used"); return false }
+    let q = Queues.open()
+    defer q.release()
+    let wakers = std.sync.Channel.new<std.sys.Waker>(1)
+    defer wakers.close_drain({ move w => w.release() })
+    scope {
+        let posting = fork { post.run(c.apps, q.events) }
+        let calling = fork { run_engine(setup, ports, q, wakers) }
+        let waker = wakers.recv() catch { std.sync.ChannelClosed => { calling.join_ok(); q.events.close(); posting.join_ok(); return false } }
+        let orders = q.orders.sink()
+        let served = provide { Engine.Live(orders, q.answers, waker) } { serve_or_say(c, web.Here { script: script.clone() }, signals) }
+        let _ = q.orders.try_send(.Stop)
+        waker.wake()
+        calling.join_ok()
+        q.events.close()
+        posting.join_ok()
+        waker.release()
+        orders.release()
+        served
+    }
+}
+
+/// Webhooks go where the settings say, and those are the owner's, so an address inside their own network is fine.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, blood_crypto.Native, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try {
+            let c = config.load()?
+            let script = std.sys.Fs.read_text(c.client_file) catch { _ => fail config.Bad { message: "CLIENT_FILE, ${c.client_file}, can't be read" } }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer quiet(move signals)
+            let served = run(c, script, signals)
+            std.sys.Stdio.eprintln("stopped")
+            if served { 0 } else { 1 }
+        } catch {
+            config.Bad { message } => { std.sys.Stdio.eprintln(message); 1 }
+            _ => { std.sys.Stdio.eprintln("the server couldn't start"); 1 }
+        }
+    }
+}

@@ -1,0 +1,208 @@
+/// What a browser and Artery say to each other over the WebSocket, as `docs/PROTOCOL.md` describes it.
+namespace artery.protocol
+
+/// The most bytes in one message. A session description of a full call is about half of it.
+pub const MAX_MESSAGE: u64 = 262_144
+/// The most things one person sends, and the most they receive at once.
+pub const MAX_SENDS: u64 = 8
+pub const MAX_WANTS: u64 = 256
+/// The longest name of a media section, which RFC 9143 leaves to browsers, and theirs are short.
+const MAX_MID: u64 = 16
+
+/// The codes a WebSocket is closed with. Those from 4000 are Artery's own.
+pub const CLOSE_NORMAL: u16 = 1000
+pub const CLOSE_AWAY: u16 = 1001
+pub const CLOSE_LATER: u16 = 1013
+/// It broke the protocol, or its pass wasn't good. The message before says which.
+pub const CLOSE_REFUSED: u16 = 4000
+/// The app put them out, or ended the call.
+pub const CLOSE_REMOVED: u16 = 4001
+/// Another connection has taken this one's place.
+pub const CLOSE_REPLACED: u16 = 4002
+
+/// What somebody sends.
+@derive(Copy, Eq, Show)
+pub enum Kind { Voice, Camera, Screen, ScreenSound }
+
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Voice => "voice", .Camera => "camera", .Screen => "screen", .ScreenSound => "screen-sound" }
+}
+
+pub fn kind_of(name: str) -> Option<Kind> {
+    match name { "voice" => .Some(.Voice), "camera" => .Some(.Camera), "screen" => .Some(.Screen), "screen-sound" => .Some(.ScreenSound), _ => .None }
+}
+
+pub fn Kind.is_sound(k: Kind) -> bool { k == .Voice || k == .ScreenSound }
+
+/// Whether somebody with these rights may send it.
+pub fn Kind.is_allowed(k: Kind, can: artery.passes.Rights) -> bool {
+    match k { .Voice => can.voice, .Camera => can.camera, .Screen | .ScreenSound => can.screen }
+}
+
+/// The size of a picture to receive.
+@derive(Copy, Eq, Show)
+pub enum Size { Small, Large, Nothing }
+
+/// A section of the browser's offer that sends something.
+@derive(Eq, Show)
+pub struct Sends { pub mid: str, pub kind: Kind, pub muted: bool }
+
+/// A section of the browser's offer that receives a track.
+@derive(Eq, Show)
+pub struct Wants { pub mid: str, pub track: str, pub size: Size = .Large }
+
+/// What a browser says.
+@derive(Eq, Show)
+pub enum Said {
+    Join { pass: str }
+    Resume { token: str }
+    Offer { id: u64, sdp: str, sends: Vec<Sends>, wants: Vec<Wants> }
+    Mute { track: str, muted: bool }
+    Quality { track: str, size: Size }
+    Leave
+    Ping
+}
+
+/// Why a message can't be read, for whoever writes a client.
+@derive(Eq, Show)
+pub struct Bad { pub why: str }
+
+fn text_of(c: std.json.Cursor, key: str, most: u64) -> str fails { Bad } {
+    let .Ok(.Some(text)) = (try c.opt_str(key)) else { fail Bad { why: "`$key` has to be text" } }
+    if text.len() > most { fail Bad { why: "`$key` is too long" } }
+    text
+}
+
+fn size_of(c: std.json.Cursor, otherwise: Option<Size>) -> Size fails { Bad } {
+    let why = "`size` has to be small, large or none"
+    let .Ok(found) = (try c.opt_str("size")) else { fail Bad { why } }
+    let .Some(name) = found else { return otherwise ?? fail Bad { why } }
+    match name {
+        "small" => .Small
+        "large" => .Large
+        "none" => .Nothing
+        _ => { fail Bad { why } }
+    }
+}
+
+fn flag_of(c: std.json.Cursor, key: str) -> bool fails { Bad } {
+    let .Ok(.Some(value)) = (try c.opt_bool(key)) else { fail Bad { why: "`$key` has to be true or false" } }
+    value
+}
+
+/// The name of a media section, which must be one that can stand in a session description.
+fn mid_of(c: std.json.Cursor) -> str fails { Bad } {
+    let mid = text_of(c, "mid", MAX_MID)?
+    let is_token = !mid.is_empty() && std.bytes.of_str(mid).view_of().all({ b => b > 32 && b < 127 })
+    if !is_token { fail Bad { why: "`mid` isn't the name of a section" } }
+    mid
+}
+
+/// The JSON of each item of a list, or nothing when there are too many.
+fn listed(c: std.json.Cursor, key: str, most: u64) -> Option<Vec<Vec<u8>>> fails { std.json.Bad } {
+    let found: Vec<Vec<u8>> = []
+    let list = c.field(key)?
+    if list.kind()? != .Array { return .None }
+    while list.next_elem()? is .Some(item) {
+        if found.len() >= most { return .None }
+        found.push(item.raw()?.to_vec())
+    }
+    .Some(found)
+}
+
+fn items_of(c: std.json.Cursor, key: str, most: u64) -> Vec<Vec<u8>> fails { Bad } {
+    let .Ok(.Some(found)) = (try listed(c, key, most)) else { fail Bad { why: "`$key` has to be a list of at most $most" } }
+    found
+}
+
+/// Reads a message, which can be any text at all.
+pub fn read(text: str) -> Said fails { Bad } {
+    if text.len() > MAX_MESSAGE { fail Bad { why: "The message is too long" } }
+    let .Ok(whole) = (try std.json.Value.parse(text)) else { fail Bad { why: "The message isn't JSON" } }
+    if !whole.is_object() { fail Bad { why: "The message isn't an object" } }
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    match text_of(c, "type", 32)? {
+        "join" => .Join { pass: text_of(c, "pass", artery.passes.MAX_PASS)? }
+        "resume" => .Resume { token: text_of(c, "token", 64)? }
+        "offer" => read_offer(c)?
+        "mute" => .Mute { track: text_of(c, "track", 64)?, muted: flag_of(c, "muted")? }
+        "quality" => .Quality { track: text_of(c, "track", 64)?, size: size_of(c, .None)? }
+        "leave" => .Leave
+        "ping" => .Ping
+        _ => { fail Bad { why: "There's no message of that `type`" } }
+    }
+}
+
+fn read_offer(c: std.json.Cursor) -> Said fails { Bad } {
+    let .Ok(.Some(id)) = (try c.opt_u64("id")) else { fail Bad { why: "`id` has to be a number" } }
+    if id > 9_007_199_254_740_991 { fail Bad { why: "`id` is too large" } }
+    let sdp = text_of(c, "sdp", MAX_MESSAGE)?
+    let mids: Vec<str> = []
+    let sends: Vec<Sends> = []
+    for json in items_of(c, "sends", MAX_SENDS)? {
+        let item = std.json.Cursor.new(json)
+        let kind = kind_of(text_of(item, "track", 32)?) ?? fail Bad { why: "There's no `track` of that kind" }
+        // One of each: a second camera would have no name of its own.
+        if sends.any({ s => s.kind == kind }) { fail Bad { why: "The same `track` is sent twice" } }
+        let mid = mid_of(item)?
+        mids.push(mid.clone())
+        sends.push(Sends { mid, kind, muted: flag_of(item, "muted")? })
+    }
+    let wants: Vec<Wants> = []
+    for json in items_of(c, "wants", MAX_WANTS)? {
+        let item = std.json.Cursor.new(json)
+        let mid = mid_of(item)?
+        mids.push(mid.clone())
+        wants.push(Wants { mid, track: text_of(item, "track", 64)?, size: size_of(item, .Some(.Large))? })
+    }
+    mids.sort()
+    for i in 1..mids.len() { if mids[i] == mids[i - 1] { fail Bad { why: "The same `mid` is used twice" } } }
+    .Offer { id, sdp, sends, wants }
+}
+
+/// A track as the others see it.
+@derive(Eq, Show, std.Json)
+pub struct TrackSeen { pub id: str, pub kind: str, pub muted: bool }
+
+/// Somebody in a call, on one device.
+pub struct Seen {
+    pub device: str
+    pub person: str
+    pub name: Option<str>
+    pub data: Option<str>
+    pub tracks: Vec<TrackSeen>
+}
+
+fn q(text: str) -> str { std.json.encode(text) }
+
+/// Written by hand, as `data` is JSON already and goes in as it came.
+pub fn Seen.text(s: Seen) -> str {
+    let name = if s.name is .Some(n) { ",\"name\":${q(n)}" } else { "" }
+    let data = if s.data is .Some(d) { ",\"data\":$d" } else { "" }
+    "{\"device\":${q(s.device)},\"id\":${q(s.person)}$name$data,\"tracks\":${std.json.encode(s.tracks)}}"
+}
+
+/// Tells a browser to look for a way to us again, since what it sends comes from another address than before.
+pub const RESTART: str = "{\"type\":\"restart\"}"
+
+pub fn joined(device: str, resume: str, can: artery.passes.Rights, people: [Seen]) -> str {
+    let texts: Vec<str> = []
+    for p in people { texts.push(p.text()) }
+    "{\"type\":\"joined\",\"device\":${q(device)},\"resume\":${q(resume)},\"can\":${std.json.encode(can.names())},\"people\":[${std.text.join(texts, ",")}]}"
+}
+pub fn answer(id: u64, sdp: str, refused: [Kind], tracks: [(Kind, str)]) -> str {
+    let no: Vec<str> = []
+    for k in refused { no.push(k.name()) }
+    let yes: Vec<str> = []
+    for (k, track) in tracks { yes.push("${q(k.name())}:${q(track)}") }
+    "{\"type\":\"answer\",\"id\":$id,\"sdp\":${q(sdp)},\"tracks\":{${std.text.join(yes, ",")}},\"refused\":${std.json.encode(no)}}"
+}
+pub fn person_joined(s: Seen) -> str { "{\"type\":\"join\",\"person\":${s.text()}}" }
+pub fn person_left(device: str) -> str { "{\"type\":\"leave\",\"device\":${q(device)}}" }
+pub fn track_began(device: str, track: TrackSeen) -> str { "{\"type\":\"track\",\"device\":${q(device)},\"track\":${std.json.encode(track)}}" }
+pub fn track_ended(device: str, track: str) -> str { "{\"type\":\"untrack\",\"device\":${q(device)},\"track\":${q(track)}}" }
+pub fn track_muted(device: str, track: str, muted: bool) -> str { "{\"type\":\"mute\",\"device\":${q(device)},\"track\":${q(track)},\"muted\":$muted}" }
+pub fn rights_changed(can: artery.passes.Rights) -> str { "{\"type\":\"can\",\"can\":${std.json.encode(can.names())}}" }
+pub fn refusal(code: str, words: str) -> str { "{\"type\":\"error\",\"code\":${q(code)},\"error\":${q(words)}}" }
+pub fn pong() -> str { "{\"type\":\"pong\"}" }

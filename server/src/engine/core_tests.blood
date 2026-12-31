@@ -1,0 +1,866 @@
+/// Whole calls in memory: passes go in as text and packets as bytes, and time is a number. The browsers here are the
+/// library's own peers, so they show that the rules hold, and not that real browsers agree. Those have tests of their own.
+namespace artery.engine
+
+const SECOND: u64 = 1_000_000_000
+/// The time of day when a test begins, in seconds.
+const NOON: u64 = 1_800_000_000
+const SECRET: str = "a-secret-for-tests-that-is-long-enough"
+const OTHERS: str = "another-apps-secret-0123456789-abcdef"
+
+/// A browser: its WebSocket's number, its connection, and what it has been told and sent.
+linear struct Browser {
+    socket: u64
+    connection: webrtc_peer.Connection
+    agent: ice.Agent
+    address: std.sys.SocketAddr
+    offers: u64
+    told: Vec<str>
+    closed: Option<u16>
+    /// The payloads that arrived, each with its section.
+    got: Vec<(str, Vec<u8>)>
+}
+
+/// `loss` is how many packets in a hundred never arrive, as `seed` has it. Half of those of the browser `victim`, both
+/// ways, are damaged, and come before the right one or, if it isn't kept, in place of it.
+linear struct World { core: Core, browsers: Vec<Browser>, at: u64, loss: u64 = 0, seed: u64 = 1, victim: Option<u64> = .None, keeps: bool = true, damages: u64 = 0 }
+
+fn World.pick(mut w: World, below: u64) -> u64 {
+    w.seed = w.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (w.seed >> 33) % below
+}
+
+/// What becomes of a packet to or from a browser on its way.
+fn World.carried(mut w: World, i: u64, packet: [u8]) -> Vec<Vec<u8>> {
+    if w.victim != .Some(i) || packet.is_empty() || w.pick(2) == 0 { return [packet.to_vec()] }
+    let bytes = packet.to_vec()
+    match w.pick(4) {
+        0 => bytes.truncate(w.pick(packet.len()))
+        1 => for _ in 0..1 + w.pick(8) { bytes.push(w.pick(256).to_u8()) }
+        _ => for _ in 0..1 + w.pick(4) { let n = w.pick(packet.len()); bytes[n] = w.pick(256).to_u8() }
+    }
+    w.damages += 1
+    if w.keeps { [bytes, packet.to_vec()] } else { [bytes] }
+}
+
+fn World.is_lost(mut w: World) -> bool {
+    w.seed = w.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (w.seed >> 33) % 100 < w.loss
+}
+
+fn World.now(w: World) -> Now { Now { mono: w.at, unix: NOON * SECOND + w.at } }
+
+fn new_world(max_people: u64, max_calls: u64) -> World needs { blood_crypto.Native, std.sys.Random } fails { std.sys.IoError, blood_crypto.CryptoError, std.Malformed } {
+    let apps: Vec<artery.passes.App> = [
+        artery.passes.App { key: "demo", secret: std.Redacted.new(SECRET.clone()), max_people, max_calls }
+        artery.passes.App { key: "other", secret: std.Redacted.new(OTHERS.clone()) }
+    ]
+    let core = Core.new(Setup { apps, addresses: [std.sys.SocketAddr.parse("10.0.0.1:7882")?], certificate: artery.media.new_certificate()? })?
+    World { core: move core, browsers: Vec.new_linear(), at: 1000 * SECOND }
+}
+
+fn World.end(move w: World) needs { blood_crypto.Native } {
+    let now = w.now()
+    let World { core, browsers, .. } = move w
+    let _ = (move core).close(now)
+    browsers.drain_with { move b => let Browser { connection, .. } = move b; connection.free() }
+}
+
+fn signed(app: str, call: str, person: str, more: str, w: World) -> str needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    let now = w.now().seconds()
+    let claims = "{\"iss\":\"$app\",\"call\":\"$call\",\"sub\":\"$person\",\"iat\":$now,\"exp\":${now + 300}$more}"
+    let body = "${std.enc.base64_str(b"{\"alg\":\"HS256\"}", .UrlNoPad)}.${std.enc.base64_str(std.bytes.of_str(claims), .UrlNoPad)}"
+    let secret: view str = if app == "demo" { SECRET } else { OTHERS }
+    "$body.${std.enc.base64_str(blood_crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(body))?, .UrlNoPad)}"
+}
+
+/// A new browser that has shown a pass, whether it was let in or not. Its place among the browsers is its number less one.
+fn World.show(mut w: World, pass: str) -> u64 needs { blood_crypto.Native } fails { rtcerr.Error, ice.Error, blood_crypto.CryptoError, std.Malformed } {
+    let i = w.browsers.len_linear()
+    let made = blood_crypto.ecdsa_self_signed(1)?
+    let names = ice.Credentials.from_random(blood_crypto.random_bytes(ice.RANDOM_BYTES)?)
+    let identity = webrtc_peer.Identity { certificate_pem: made.certificate_pem.clone(), key_pem: made.key_pem.clone(), credentials: names.clone() }
+    let start = webrtc_peer.Start { now: w.at, unix: NOON * SECOND + w.at }
+    let connection = webrtc_peer.Connection.new(webrtc_peer.Config { connection: i }, media_engine.MediaEngine.with_defaults(), identity, blood_crypto.random_bytes(webrtc_peer.SEED_SIZE)?, start)?
+    let agent = ice.Agent.new(ice.Config {}, names, blood_crypto.random_bytes(64)?) catch { e => { (move connection).free(); fail e } }
+    let address = std.sys.SocketAddr.parse("10.0.1.1:${5000 + i}") catch { e => { (move connection).free(); fail e } }
+    w.browsers.push_linear(Browser { socket: i + 1, connection: move connection, agent, address, offers: 0, told: [], closed: .None, got: [] })
+    w.core.opened(i + 1, w.now())
+    w.say(i, "{\"type\":\"join\",\"pass\":${std.json.encode(pass)}}")
+    i
+}
+
+fn World.say(mut w: World, i: u64, text: str) needs { blood_crypto.Native } {
+    let now = w.now()
+    w.core.heard(w.browsers[i].socket, text, now)
+    w.settle()
+}
+
+/// Gives every browser what the core has for it, until nobody has anything more to say.
+fn World.settle(mut w: World) needs { blood_crypto.Native } {
+    loop {
+        let now = w.now()
+        for d in move std.mem.take(mut w.core.todo) {
+            match move d {
+                .Say { socket, text } => for i in 0..w.browsers.len_linear() { if w.browsers[i].socket == socket && w.browsers[i].closed is .None { w.browsers[i].told.push(text.clone()) } }
+                .Close { socket, code } => {
+                    for i in 0..w.browsers.len_linear() { if w.browsers[i].socket == socket && w.browsers[i].closed is .None { w.browsers[i].closed = .Some(code) } }
+                    w.core.closed(socket, true, now)
+                }
+            }
+        }
+        let sent = std.mem.take(mut w.core.out)
+        for s in sent { if w.is_lost() { continue }
+            for i in 0..w.browsers.len_linear() { if w.browsers[i].address == s.to { for p in w.carried(i, s.packet) { w.browsers[i].take_packet(p, now.mono) } } } }
+        let is_quiet = sent.is_empty()
+        for i in 0..w.browsers.len_linear() {
+            for packet in w.browsers[i].outgoing(now.mono) { is_quiet = false; if w.is_lost() { continue }; let from = w.browsers[i].address; for p in w.carried(i, packet) { w.core.packet(from, p, now) } }
+        }
+        if is_quiet && w.core.todo.is_empty() { return }
+    }
+}
+
+fn server_address() -> std.sys.SocketAddr { std.sys.SocketAddr.parse("10.0.0.1:7882") ?? std.sys.SocketAddr.unspecified(0) }
+
+fn Browser.take_packet(mut b: Browser, packet: [u8], now: u64) needs { blood_crypto.Native } {
+    b.agent.apply(.Packet { link: 0, from: server_address(), packet: packet.to_vec() }, now) ?? ()
+}
+
+/// What the browser's connection wants to send, after it has done everything else it was asked to.
+fn Browser.outgoing(mut b: Browser, now: u64) -> Vec<Vec<u8>> needs { blood_crypto.Native } {
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..32 {
+        let is_quiet = true
+        for e in move b.connection.take_effects() {
+            is_quiet = false
+            match move e {
+                .Transmit { packet } => b.agent.apply(.Send { data: move packet }, now) ?? ()
+                .Gather => { b.agent.apply(.AddLocal { candidate: ice.Candidate.from_socket(.Host, .Udp, .None, b.address), link: 0 }, now) ?? (); b.connection.gathering_done() }
+                .StartIce { controlling, remote } => b.agent.apply(.Start { controlling, remote }, now) ?? ()
+                .RestartIce { local } => { b.agent.apply(.Restart { local }, now) ?? (); b.agent.apply(.AddLocal { candidate: ice.Candidate.from_socket(.Host, .Udp, .None, b.address), link: 0 }, now) ?? () }
+                .AddCandidate { candidate } => b.agent.apply(.AddRemote { candidate }, now) ?? ()
+                .CloseIce => ()
+            }
+        }
+        for e in move b.agent.take_effects() {
+            is_quiet = false
+            match move e {
+                .Transmit { packet, .. } => out.push(move packet)
+                .Data { packet } => b.connection.receive(move packet, now)
+                .Selected { local, remote } => b.connection.selected(local, remote, now)
+                .Changed { state } => b.connection.ice_state(state)
+                _ => ()
+            }
+        }
+        if is_quiet { break }
+    }
+    for e in move b.connection.take_events() {
+        if move e is .Media { transceiver, packet, .. } { b.got.push((b.connection.transceivers()[transceiver].mid() ?? "", packet.payload.clone())) }
+    }
+    out
+}
+
+/// Lets time pass, in steps of a twentieth of a second.
+fn World.pass(mut w: World, seconds: u64) needs { blood_crypto.Native } {
+    for _ in 0..seconds * 20 {
+        w.at += SECOND / 20
+        let now = w.now()
+        for i in 0..w.browsers.len_linear() {
+            if (w.browsers[i].agent.next_deadline() ?? std.u64.MAX) <= now.mono { w.browsers[i].agent.apply(.Timer, now.mono) ?? () }
+            w.browsers[i].connection.tick(now.mono)
+        }
+        if w.core.due() <= w.at { w.core.tick(now) }
+        w.settle()
+    }
+}
+
+fn opus() -> media_engine.Codec { media_engine.Codec { mime_type: media_engine.MIME_OPUS, clock_rate: 48000, channels: 2, fmtp: "minptime=10;useinbandfec=1" } }
+
+/// Offers whatever sections the browser has, sending its voice if it's asked to, and wanting these tracks.
+fn World.offer(mut w: World, i: u64, speaks: bool, wants: Vec<str>) needs { blood_crypto.Native } fails { rtcerr.Error, blood_crypto.CryptoError, std.json.Bad } {
+    let has = w.browsers[i].connection.transceivers().len()
+    if speaks && !w.browsers[i].connection.transceivers().any({ t => !t.sender().encodings().is_empty() }) {
+        let at = w.browsers[i].connection.add_transceiver(.Audio, .SendOnly)?
+        w.browsers[i].connection.add_layer(at, media_pipeline.track.TrackInfo { id: "v", stream_id: "v", codec: opus() }, blood_crypto.random_bytes(webrtc_peer.TRACK_RANDOM_BYTES)?)?
+    }
+    let ears: Vec<u64> = []
+    for t in 0..w.browsers[i].connection.transceivers().len() { if w.browsers[i].connection.transceivers()[t].sender().encodings().is_empty() { ears.push(t) } }
+    while ears.len() < std.num.max(wants.len(), if has == 0 && !speaks { 1 } else { 0 }) { ears.push(w.browsers[i].connection.add_transceiver(.Audio, .RecvOnly)?) }
+    let offer = w.browsers[i].connection.create_offer(webrtc_peer.OfferOptions {}, blood_crypto.random_bytes(ice.RANDOM_BYTES)?)?
+    w.browsers[i].connection.set_local_description(offer, w.at)?
+    let sends: Vec<str> = []
+    for t in w.browsers[i].connection.transceivers() { if speaks && !t.sender().encodings().is_empty() { sends.push("{\"mid\":\"${t.mid() ?? ""}\",\"track\":\"voice\",\"muted\":false}") } }
+    let wanted: Vec<str> = []
+    for n in 0..ears.len() { wanted.push("{\"mid\":\"${w.browsers[i].connection.transceivers()[ears[n]].mid() ?? ""}\",\"track\":\"${if n < wants.len() { wants[n].clone() } else { "" }}\"}") }
+    w.browsers[i].offers += 1
+    let id = w.browsers[i].offers
+    w.say(i, "{\"type\":\"offer\",\"id\":$id,\"sdp\":${std.json.encode(offer.sdp)},\"sends\":[${std.text.join(sends, ",")}],\"wants\":[${std.text.join(wanted, ",")}]}")
+    for text in w.browsers[i].told.clone() {
+        let v = std.json.Value.parse(text)?
+        if v.get_view("type") is .Some(kind) && kind.as_str() == .Some("answer") {
+            if v.get_view("id") is .Some(n) && n.as_u64() == .Some(id) && v.get_view("sdp") is .Some(sdp) { w.browsers[i].connection.set_remote_description(jsep.SessionDescription { kind: .Answer, sdp: sdp.as_str() ?? "" }, w.at)? }
+        }
+    }
+    w.settle()
+}
+
+/// How many of a browser's packets of voice have this first byte.
+fn World.count(w: World, i: u64, first: u8) -> u64 {
+    let n: u64 = 0
+    for g in w.browsers[i].got { if !g.1.is_empty() && g.1[0] == first { n += 1 } }
+    n
+}
+
+/// Sends a packet of voice, with these bytes in it.
+fn World.speak(mut w: World, i: u64, number: u16, payload: [u8]) needs { blood_crypto.Native } {
+    let at = w.browsers[i].connection.transceivers().find_index({ t => !t.sender().encodings().is_empty() }) ?? return
+    let bound = try w.browsers[i].connection.binding(at, 0)
+    if bound is .Ok(b) {
+        let packet = rtp.Packet { header: rtp.Header { payload_type: b.format.payload_type, sequence_number: number, timestamp: number.to_u32() * 960, ssrc: b.ssrc }, payload: payload.to_vec() }
+        let one = media_pipeline.track.PacketBuffer.new()
+        media_pipeline.track.TrackWriter.write_rtp(mut one, i, packet, w.at) ?? ()
+        w.browsers[i].connection.write_packets(one, w.at) ?? ()
+    }
+    w.settle()
+}
+
+/// Every message of a type that a browser was told.
+fn World.told(w: World, i: u64, kind: str) -> Vec<str> { [t.clone() for t in w.browsers[i].told if t.starts_with("{\"type\":\"$kind\"")] }
+
+fn World.code(w: World, i: u64) -> str {
+    let errors = w.told(i, "error")
+    if errors.is_empty() { return "" }
+    let v = std.json.Value.parse(errors[errors.len() - 1]) ?? std.json.Value.Null
+    if v.get_view("code") is .Some(c) { c.as_str() ?? "" } else { "" }
+}
+
+fn World.field(w: World, i: u64, kind: str, name: str) -> str {
+    let all = w.told(i, kind)
+    if all.is_empty() { return "" }
+    let v = std.json.Value.parse(all[all.len() - 1]) ?? std.json.Value.Null
+    if v.get_view(name) is .Some(c) { c.as_str() ?? "" } else { "" }
+}
+
+/// The id of the voice that somebody sends, as they were told it.
+fn World.voice_of(w: World, i: u64) -> str {
+    let all = w.told(i, "answer")
+    if all.is_empty() { return "" }
+    let v = std.json.Value.parse(all[all.len() - 1]) ?? std.json.Value.Null
+    if v.get_view("tracks") is .Some(t) && t.get_view("voice") is .Some(id) { id.as_str() ?? "" } else { "" }
+}
+
+/// Two people in a call who hear each other: 0 and 1. Whether it worked shows in what they hear.
+fn two_talking() -> World needs { blood_crypto.Native, std.sys.Random } fails { std.sys.IoError, blood_crypto.CryptoError, std.Malformed } {
+    let w = new_world(3, 2)?
+    let _: Option<bool> = try {
+        for person in ["maya", "leo"] { let _ = w.show(signed("demo", "kitchen", person, "", w)?)? }
+        w.offer(0, true, [])?
+        w.offer(1, true, [w.voice_of(0)])?
+        w.offer(0, true, [w.voice_of(1)])?
+        w.pass(2)
+        true
+    }
+    move w
+}
+
+fn heard(w: World, i: u64, payload: [u8]) -> bool { w.browsers[i].got.any({ g => g.1 == payload.to_vec() }) }
+
+fn ask(mut w: World, app: str, what: Ask) -> Reply needs { blood_crypto.Native } {
+    let secret: str = if app == "demo" { SECRET } else { OTHERS }
+    let now = w.now()
+    let reply = w.core.answer(.Some(Caller { key: app.clone(), secret: std.Redacted.new(secret) }), what, now)
+    w.settle()
+    reply
+}
+
+const JUST_HEAR: artery.passes.Rights = artery.passes.Rights { hear: true, voice: false, camera: false, screen: false }
+
+test "two people hear each other, and exactly what was said" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        w.speak(0, 1, b"from maya")
+        w.speak(1, 1, b"from leo")
+        assert heard(w, 1, b"from maya") && heard(w, 0, b"from leo") && !heard(w, 0, b"from maya") && !heard(w, 1, b"from leo")
+        assert w.core.sizes() == (1, 2, 2)
+        (move w).end()
+    }
+}
+
+test "muted sound goes nowhere, and comes back" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let voice = w.voice_of(0)
+        w.say(0, "{\"type\":\"mute\",\"track\":\"$voice\",\"muted\":true}")
+        w.speak(0, 5, b"a secret")
+        assert !heard(w, 1, b"a secret") && w.told(1, "mute").len() == 1
+        // Somebody else's track isn't theirs to mute.
+        w.say(1, "{\"type\":\"mute\",\"track\":\"$voice\",\"muted\":false}")
+        w.speak(0, 6, b"another")
+        assert !heard(w, 1, b"another") && w.browsers[1].closed is .None
+        w.say(0, "{\"type\":\"mute\",\"track\":\"$voice\",\"muted\":false}")
+        w.speak(0, 7, b"hello again")
+        assert heard(w, 1, b"hello again")
+        (move w).end()
+    }
+}
+
+test "what was muted while nobody was connected holds from the next offer" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        w.say(0, "{\"type\":\"mute\",\"track\":\"${w.voice_of(0)}\",\"muted\":true}")
+        // The offer says that it isn't muted any more.
+        let offered: Option<bool> = try { w.offer(0, true, [w.voice_of(1)])?; true }
+        w.speak(0, 9, b"back")
+        let told = w.told(1, "mute").len()
+        let is_heard = heard(w, 1, b"back")
+        (move w).end()
+        assert offered == .Some(true) && told == 2 && is_heard
+    }
+}
+
+test "somebody who may only listen sends nothing" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(3, 2)?
+        let went: Option<bool> = try {
+            let _ = w.show(signed("demo", "kitchen", "maya", "", w)?)?
+            let _ = w.show(signed("demo", "kitchen", "leo", ",\"can\":[\"hear\"]", w)?)?
+            w.offer(1, true, [])?
+            w.offer(0, true, [])?
+            w.pass(2)
+            true
+        }
+        w.speak(1, 1, b"not allowed")
+        let refused = w.told(1, "answer")
+        assert went == .Some(true) && refused.len() == 1 && refused[0].contains("\"refused\":[\"voice\"]") && w.told(0, "track").is_empty() && w.core.sizes() == (1, 2, 1)
+        (move w).end()
+    }
+}
+
+test "somebody who may not hear gets nothing" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(3, 2)?
+        let went: Option<bool> = try {
+            let _ = w.show(signed("demo", "kitchen", "maya", "", w)?)?
+            let _ = w.show(signed("demo", "kitchen", "leo", ",\"can\":[\"voice\"]", w)?)?
+            w.offer(0, true, [])?
+            w.offer(1, true, [w.voice_of(0)])?
+            w.pass(2)
+            true
+        }
+        w.speak(0, 1, b"not for leo")
+        assert went == .Some(true) && !heard(w, 1, b"not for leo") && w.browsers[1].got.is_empty()
+        (move w).end()
+    }
+}
+
+test "the first thing said has to be a good pass" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(3, 2)?
+        for text in ["{\"type\":\"ping\"}", "{\"type\":\"leave\"}", "hello", ""] {
+            let socket = 900 + w.at
+            w.core.opened(socket, w.now())
+            w.core.heard(socket, text, w.now())
+            assert w.core.todo.len() == 2 && w.core.todo[1] is .Close { code: 4000, .. }
+            w.core.todo.clear()
+            // It's over: a pass that comes later is too late.
+            w.core.heard(socket, "{\"type\":\"join\",\"pass\":\"x\"}", w.now())
+            assert w.core.todo.is_empty()
+        }
+        let went: Option<bool> = try { let _ = w.show("a.b.c")?; let _ = w.show(signed("other", "kitchen", "eve", "", w)?.replace(".", "x."))?; true }
+        assert went == .Some(true) && w.code(0) == "pass-malformed" && w.browsers[0].closed == .Some(4000) && w.code(1).starts_with("pass-") && w.core.sizes() == (0, 0, 0)
+        (move w).end()
+    }
+}
+
+test "a connection that shows no pass is closed after ten seconds" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(3, 2)?
+        w.core.opened(77, w.now())
+        w.at += 9 * SECOND
+        w.core.tick(w.now())
+        assert w.core.todo.is_empty()
+        w.at += 2 * SECOND
+        w.core.tick(w.now())
+        assert w.core.todo.len() == 2 && w.core.todo[1] is .Close { socket: 77, code: 4000 }
+        (move w).end()
+    }
+}
+
+test "calls, people and devices have limits" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(3, 2)?
+        let went: Option<bool> = try {
+            for person in ["a", "b", "c", "d"] { let _ = w.show(signed("demo", "one", person, "", w)?)? }
+            let _ = w.show(signed("demo", "two", "a", "", w)?)?
+            let _ = w.show(signed("demo", "three", "a", "", w)?)?
+            // Another app's calls don't count, even of the same name.
+            for _ in 0..5 { let _ = w.show(signed("other", "one", "a", "", w)?)? }
+            true
+        }
+        assert went == .Some(true) && w.code(3) == "call-full" && w.code(4) == "" && w.code(5) == "too-many-calls"
+        for i in 6..10 { assert w.code(i) == "" }
+        assert w.code(10) == "too-many-devices" && w.core.sizes() == (3, 8, 0)
+        (move w).end()
+    }
+}
+
+test "nobody new is let in while it's too busy, and those who are here can come back" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let went: Option<bool> = try {
+            let token = w.field(0, "joined", "resume")
+            w.core.busy = 760
+            let late = w.show(signed("demo", "kitchen", "eve", "", w)?)?
+            assert w.code(late) == "busy" && w.browsers[late].closed == .Some(1013)
+            // Whoever has no good pass learns nothing of how busy it is.
+            let forged = w.show("nonsense")?
+            assert w.code(forged) == "pass-malformed"
+            w.core.closed(1, false, w.now())
+            w.core.opened(900, w.now())
+            w.core.heard(900, "{\"type\":\"resume\",\"token\":\"$token\"}", w.now())
+            assert w.core.todo.any({ d => if d is .Say { socket, text } { socket == 900 && text.contains("joined") } else { false } })
+            w.core.busy = 0
+            let last = w.show(signed("demo", "kitchen", "eve", "", w)?)?
+            w.code(last) == ""
+        }
+        assert went == .Some(true)
+        (move w).end()
+    }
+}
+
+test "a crowd that comes at once is counted before it can be measured" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(100, 100)?
+        let went: Option<bool> = try {
+            w.core.busy = 600
+            let refused: u64 = 0
+            for n in 0..60 { let i = w.show(signed("demo", "c${n % 10}", "p$n", "", w)?)?; if w.code(i) == "busy" { refused += 1 } }
+            assert refused == 30
+            w.pass(3)
+            let last = w.show(signed("demo", "c1", "late", "", w)?)?
+            w.code(last) == ""
+        }
+        assert went == .Some(true)
+        (move w).end()
+    }
+}
+
+test "somebody who comes back within the grace never left" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let token = w.field(0, "joined", "resume")
+        w.core.closed(1, false, w.now())
+        w.pass(14)
+        // Media goes on meanwhile: only the WebSocket was lost.
+        w.speak(0, 20, b"still here")
+        assert heard(w, 1, b"still here") && w.told(1, "leave").is_empty()
+        w.core.opened(50, w.now())
+        w.browsers[0].socket = 50
+        w.say(0, "{\"type\":\"resume\",\"token\":\"$token\"}")
+        w.pass(20)
+        assert w.told(0, "joined").len() == 2 && w.told(1, "leave").is_empty() && w.core.sizes() == (1, 2, 2)
+        // A second connection with the token takes the place of the first.
+        w.core.opened(51, w.now())
+        w.core.heard(51, "{\"type\":\"resume\",\"token\":\"$token\"}", w.now())
+        w.settle()
+        assert w.browsers[0].closed == .Some(4002) && w.core.sizes() == (1, 2, 2)
+        (move w).end()
+    }
+}
+
+test "somebody who doesn't come back has left, and their place is gone" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let token = w.field(0, "joined", "resume")
+        w.core.closed(1, false, w.now())
+        w.pass(16)
+        assert w.told(1, "leave").len() == 1 && w.told(1, "untrack").len() == 1 && w.core.sizes() == (1, 1, 1)
+        w.core.opened(50, w.now())
+        w.browsers[0].socket = 50
+        w.say(0, "{\"type\":\"resume\",\"token\":\"$token\"}")
+        assert w.code(0) == "gone"
+        (move w).end()
+    }
+}
+
+test "leaving is at once, and the last one ends the call" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        w.say(0, "{\"type\":\"leave\"}")
+        assert w.browsers[0].closed == .Some(1000) && w.told(1, "leave").len() == 1 && w.core.sizes() == (1, 1, 1)
+        w.core.closed(2, true, w.now())
+        assert w.core.sizes() == (0, 0, 0)
+        let what = [h.what.clone() for h in w.core.happened]
+        assert what == ["call.began", "person.joined", "person.joined", "track.began", "track.began", "track.ended", "person.left", "track.ended", "person.left", "call.ended"]
+        for i in 0..w.core.happened.len() { assert w.core.happened[i].count == i + 1 && w.core.happened[i].call == "kitchen" }
+        (move w).end()
+    }
+}
+
+test "somebody put out stays out, until a newer pass" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let old = signed("demo", "kitchen", "leo", "", w) ?? ""
+        assert ask(mut w, "demo", .Remove { call: "kitchen", person: "leo" }).status == 204
+        assert w.code(1) == "removed" && w.browsers[1].closed == .Some(4001) && w.told(0, "leave").len() == 1
+        w.speak(0, 30, b"without leo")
+        assert !heard(w, 1, b"without leo")
+        let went: Option<bool> = try {
+            let _ = w.show(old)?
+            w.pass(1)
+            let _ = w.show(signed("demo", "kitchen", "leo", "", w)?)?
+            true
+        }
+        assert went == .Some(true) && w.code(2) == "removed" && w.code(3) == ""
+        // Before they ever came, too.
+        assert ask(mut w, "demo", .Remove { call: "kitchen", person: "eve" }).status == 204
+        let eve: Option<bool> = try { let _ = w.show(signed("demo", "kitchen", "eve", "", w)?)?; true }
+        assert eve == .Some(true) && w.code(4) == "removed"
+        (move w).end()
+    }
+}
+
+test "rights that were taken stay taken with the old pass" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let old = signed("demo", "kitchen", "leo", "", w) ?? ""
+        let reply = ask(mut w, "demo", .Change { call: "kitchen", person: "leo", can: JUST_HEAR })
+        assert reply.status == 200 && reply.body == "{\"can\":[\"hear\"]}" && w.told(1, "can").len() == 1 && w.told(0, "untrack").len() == 1
+        w.speak(1, 40, b"silenced")
+        assert !heard(w, 0, b"silenced")
+        w.say(1, "{\"type\":\"leave\"}")
+        let went: Option<bool> = try { let _ = w.show(old)?; true }
+        assert went == .Some(true) && w.told(2, "joined").len() == 1 && w.told(2, "joined")[0].contains("\"can\":[\"hear\"]")
+        (move w).end()
+    }
+}
+
+test "an app sees and changes only its own calls" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        assert ask(mut w, "other", .Calls).body == "{\"calls\":[]}"
+        assert ask(mut w, "other", .Call { call: "kitchen" }).status == 404 && ask(mut w, "other", .End { call: "kitchen" }).status == 404
+        assert ask(mut w, "other", .Change { call: "kitchen", person: "leo", can: JUST_HEAR }).status == 404
+        assert ask(mut w, "other", .Remove { call: "kitchen", person: "leo" }).status == 204
+        // Same name, same people, another app: another call.
+        let went: Option<bool> = try { let _ = w.show(signed("other", "kitchen", "eve", "", w)?)?; w.offer(2, false, [w.voice_of(0)])?; w.pass(2); true }
+        w.speak(0, 50, b"private")
+        assert went == .Some(true) && w.core.sizes() == (2, 3, 2) && w.browsers[2].got.is_empty() && w.told(2, "joined")[0].contains("\"people\":[]")
+        let mine = ask(mut w, "demo", .Call { call: "kitchen" })
+        assert mine.status == 200 && mine.body.contains("\"person\":\"maya\"") && mine.body.contains("\"person\":\"leo\"") && !mine.body.contains("eve")
+        // The other app's secret with this app's key, and no secret at all.
+        for caller in [Option<Caller>.Some(Caller { key: "demo", secret: std.Redacted.new(OTHERS.clone()) }), .Some(Caller { key: "demo", secret: std.Redacted.new("") }), .Some(Caller { key: "nobody", secret: std.Redacted.new(SECRET.clone()) }), Option<Caller>.None] {
+            assert w.core.answer(caller, .Calls, w.now()).status == 401
+        }
+        assert ask(mut w, "demo", .End { call: "kitchen" }).status == 204 && w.code(0) == "ended" && w.code(1) == "ended" && w.core.sizes() == (1, 1, 0)
+        (move w).end()
+    }
+}
+
+test "a pass that ends puts its person out at the time it says" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(3, 2)?
+        let went: Option<bool> = try { let _ = w.show(signed("demo", "k", "a", ",\"until\":${w.now().seconds() + 5}", w)?)?; true }
+        w.pass(4)
+        assert went == .Some(true) && w.browsers[0].closed is .None
+        w.pass(2)
+        assert w.code(0) == "over" && w.browsers[0].closed == .Some(4001) && w.core.sizes() == (0, 0, 0)
+        (move w).end()
+    }
+}
+
+test "too many messages end it, and a steady stream doesn't" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        for _ in 0..300 { w.at += SECOND / 10; w.core.heard(1, "{\"type\":\"ping\"}", w.now()) }
+        w.settle()
+        assert w.browsers[0].closed is .None
+        for _ in 0..150 { w.core.heard(1, "{\"type\":\"ping\"}", w.now()) }
+        w.settle()
+        assert w.code(0) == "too-fast" && w.core.sizes() == (1, 1, 1)
+        (move w).end()
+    }
+}
+
+test "offers that can't be used end only the one who sent them" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        for sdp in ["", "v=0", "x".repeat(200000), "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".repeat(300), "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n"] {
+            let w = two_talking()?
+            w.say(0, "{\"type\":\"offer\",\"id\":9,\"sdp\":${std.json.encode(sdp)},\"sends\":[],\"wants\":[{\"mid\":\"0\",\"track\":\"\"}]}")
+            assert w.code(0) == "bad-offer" && w.browsers[1].closed is .None && w.core.sizes() == (1, 1, 1)
+            (move w).end()
+        }
+    }
+}
+
+test "a voice can't be sent where a picture goes, nor asked for there" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let went: Option<bool> = try {
+            let at = w.browsers[1].connection.add_transceiver(.Video, .RecvOnly)?
+            let offer = w.browsers[1].connection.create_offer(webrtc_peer.OfferOptions {}, blood_crypto.random_bytes(ice.RANDOM_BYTES)?)?
+            w.browsers[1].connection.set_local_description(offer, w.at)?
+            let mid = w.browsers[1].connection.transceivers()[at].mid() ?? ""
+            w.say(1, "{\"type\":\"offer\",\"id\":2,\"sdp\":${std.json.encode(offer.sdp)},\"sends\":[],\"wants\":[{\"mid\":\"$mid\",\"track\":\"${w.voice_of(0)}\"}]}")
+            w.speak(0, 80, b"voice")
+            assert w.told(1, "answer").len() == 2 && !heard(w, 1, b"voice")
+            w.say(1, "{\"type\":\"offer\",\"id\":3,\"sdp\":${std.json.encode(offer.sdp)},\"sends\":[{\"mid\":\"$mid\",\"track\":\"voice\",\"muted\":false}],\"wants\":[]}")
+            true
+        }
+        assert went == .Some(true) && w.code(1) == "bad-offer" && w.browsers[0].closed is .None
+        (move w).end()
+    }
+}
+
+test "a browser's own numbers for its codecs are used" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(3, 2)?
+        let went: Option<bool> = try {
+            for person in ["maya", "leo"] { let _ = w.show(signed("demo", "kitchen", person, "", w)?)? }
+            w.offer(0, true, [])?
+            // Firefox calls Opus 109, and what's not in our list has numbers that are.
+            let sdp = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=fingerprint:sha-256 ${std.text.join(Vec.filled<str>(32, "AB"), ":")}\r\nm=audio 9 UDP/TLS/RTP/SAVPF 109 111\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\na=ice-ufrag:abcd\r\na=ice-pwd:0123456789012345678901\r\na=setup:actpass\r\na=rtpmap:109 opus/48000/2\r\na=rtpmap:111 G722/8000/1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 120\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\na=recvonly\r\na=rtcp-mux\r\na=ice-ufrag:abcd\r\na=ice-pwd:0123456789012345678901\r\na=setup:actpass\r\na=rtpmap:96 H264/90000\r\na=rtpmap:120 VP8/90000\r\n"
+            w.say(1, "{\"type\":\"offer\",\"id\":1,\"sdp\":${std.json.encode(sdp)},\"sends\":[],\"wants\":[{\"mid\":\"0\",\"track\":\"${w.voice_of(0)}\"},{\"mid\":\"1\",\"track\":\"\"}]}")
+            assert w.code(1) == ""
+            let seats: view Vec<Seat> = w.core.members[1].seats
+            assert seats.len() == 2 && (seats[0].lane is .Some(sound) && sound.payload_type == 109) && (seats[1].lane is .Some(picture) && picture.payload_type == 120)
+            true
+        }
+        assert went == .Some(true)
+        (move w).end()
+    }
+}
+
+test "packets from strangers change nothing" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let stranger = std.sys.SocketAddr.parse("10.9.9.9:9") ?? std.sys.SocketAddr.unspecified(9)
+        let maya = w.browsers[0].address
+        let before = w.core.sizes()
+        verify.property(seed: 6, trials: 6000) { mut t =>
+            let bytes: Vec<u8> = []
+            // STUN, DTLS, RTP and RTCP, as far as their first bytes go.
+            match t.pick(5) {
+                0 => bytes = [0, 1, 0, t.pick(64).to_u8(), 0x21, 0x12, 0xA4, 0x42]
+                1 => bytes = [22, 254, 253, 0, 0, 0, 0, 0, 0, 0, t.pick(9).to_u8(), 0, t.pick(64).to_u8()]
+                2 => bytes = [0x80, 111, 0, t.pick(256).to_u8()]
+                3 => bytes = [0x81, 200 + t.pick(8).to_u8(), 0, t.pick(9).to_u8()]
+                _ => ()
+            }
+            for _ in 0..t.pick(120) { bytes.push(t.pick(256).to_u8()) }
+            // Half of them pretend to be from Maya's address, as anyone on her network could.
+            let now = w.now()
+            w.core.packet(if t.pick(2) == 0 { stranger } else { maya }, bytes, now)
+            for s in std.mem.take(mut w.core.out) { if s.to == stranger { return false } }
+            true
+        }
+        w.speak(0, 60, b"still private")
+        assert w.core.sizes() == before && heard(w, 1, b"still private") && w.core.counts.strangers > 0
+        (move w).end()
+    }
+}
+
+test "a packet that was changed on the way isn't passed on, nor one that comes twice" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let maya = w.browsers[0].address
+        // Real packets of hers, caught before they arrive.
+        let at = w.browsers[0].connection.transceivers().find_index({ t => !t.sender().encodings().is_empty() }) ?? 0
+        let .Ok(bound) = (try w.browsers[0].connection.binding(at, 0)) else { (move w).end(); assert false; return }
+        let caught: Vec<Vec<u8>> = []
+        for n in 0..20 {
+            let packet = rtp.Packet { header: rtp.Header { payload_type: bound.format.payload_type, sequence_number: 100 + n.to_u16(), timestamp: n.to_u32() * 960, ssrc: bound.ssrc }, payload: b"twenty".to_vec() }
+            let one = media_pipeline.track.PacketBuffer.new()
+            media_pipeline.track.TrackWriter.write_rtp(mut one, 0, packet, w.at) ?? ()
+            w.browsers[0].connection.write_packets(one, w.at) ?? ()
+        }
+        let now = w.now()
+        for p in move w.browsers[0].outgoing(now.mono) { if p.len() > 12 && p[0] >= 128 && p[0] < 192 { caught.push(p) } }
+        assert caught.len() == 20
+        let before = w.core.counts.packets_out
+        for p in caught { for i in 0..p.len() { let bad = p.clone(); bad[i] = bad[i] ^ 1; w.core.packet(maya, bad, now) } }
+        assert w.core.out.is_empty()
+        for p in caught { w.core.packet(maya, p, now) }
+        let first = w.core.out.len()
+        for p in caught { w.core.packet(maya, p, now) }
+        assert first == 20 && w.core.out.len() == 20 && before == w.core.counts.packets_out
+        w.settle()
+        (move w).end()
+    }
+}
+
+test "any messages, in any order, leave everyone else's call alone" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let sdp = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\na=ice-ufrag:abcd\r\na=ice-pwd:0123456789012345678901\r\na=fingerprint:sha-256 ${std.text.join(Vec.filled<str>(32, "AB"), ":")}\r\na=setup:actpass\r\na=rtpmap:111 opus/48000/2\r\n"
+        let lines: Vec<str> = []
+        for l in sdp.lines() { lines.push(l.clone()) }
+        verify.property(seed: 8, trials: 1500) { mut t =>
+            let socket = 1000 + t.pick(1000000)
+            w.core.opened(socket, w.now())
+            let pass = signed("demo", "kitchen", "eve", "", w) ?? ""
+            w.core.heard(socket, "{\"type\":\"join\",\"pass\":\"$pass\"}", w.now())
+            for _ in 0..1 + t.pick(4) {
+                let made: Vec<str> = []
+                for l in lines { match t.pick(12) { 0 => (), 1 => { made.push(l.clone()); made.push(l.clone()) }, 2 => made.push(l.replace(["a=", "0", "1", ":", " ", "audio", "ABCD"][t.pick(7)], "")), 3 => made.push("$l${t.utf8(6)}"), _ => made.push(l.clone()) } }
+                let text = match t.pick(6) {
+                    0 => "{\"type\":\"mute\",\"track\":${std.json.encode(t.utf8(9))},\"muted\":true}"
+                    1 => "{\"type\":\"quality\",\"track\":\"x\",\"size\":\"large\"}"
+                    _ => "{\"type\":\"offer\",\"id\":1,\"sdp\":${std.json.encode(std.text.join(made, "\r\n"))},\"sends\":[${if t.pick(2) == 0 { "{\"mid\":\"0\",\"track\":\"camera\",\"muted\":false}" } else { "" }}],\"wants\":[]}"
+                }
+                w.core.heard(socket, text, w.now())
+            }
+            w.at += SECOND / 20
+            w.settle()
+            w.core.closed(socket, true, w.now())
+            w.settle()
+            w.core.sizes().1 == 2
+        }
+        w.speak(0, 70, b"undisturbed")
+        assert heard(w, 1, b"undisturbed")
+        (move w).end()
+    }
+}
+
+test "a handshake that's damaged on the way hurts nobody else" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let (bad, connected): (Vec<str>, u64) = ([], 0)
+        for round in 0..150 {
+            let went: Option<bool> = try {
+                w.seed = round * 7919 + 1
+                w.keeps = round % 3 != 0
+                let i = w.show(signed("demo", "kitchen", "eve", "", w)?)?
+                w.victim = .Some(i)
+                // The browser's half is the library's too, and may give up. Only the server mustn't mind.
+                let _: Option<bool> = try { w.offer(i, true, [w.voice_of(0)])?; true }
+                w.pass(1)
+                if w.browsers[i].connection.state() == .Connected { connected += 1 }
+                w.victim = .None
+                w.core.closed(w.browsers[i].socket, true, w.now())
+                w.settle()
+                true
+            }
+            if went is .None || w.core.sizes().1 != 2 { bad.push("$round") }
+        }
+        assert std.text.join(bad, " ") == ""
+        // Most of a DTLS handshake isn't protected, so damage can end it. This only shows that both ends were reached.
+        assert connected > 20 && connected < 130
+        w.speak(0, 80, b"undisturbed")
+        assert w.damages > 300 && heard(w, 1, b"undisturbed")
+        (move w).end()
+    }
+}
+
+test "a network that loses a tenth of everything loses a tenth of what's said, and no more" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let bad: Vec<str> = []
+        for seed in 0..60 {
+            // The library's handshake waits by the real clock, so it can't be made to lose anything in a time that's made up.
+            let w = two_talking()?
+            w.loss = 10
+            w.seed = seed * 7919 + 1
+            for n in 0..200 { w.speak(0, n.to_u16(), b"A"); w.speak(1, n.to_u16(), b"B"); w.at += SECOND / 50; if n % 10 == 0 { w.pass(1) } }
+            let (a, b) = (w.count(1, 65), w.count(0, 66))
+            if a < 130 || b < 130 { bad.push("$seed: $a $b ${w.browsers[0].connection.state()} ${w.browsers[1].connection.state()} server ${w.core.links[0].connection.state()} ${w.core.links[1].connection.state()}") }
+            (move w).end()
+        }
+        assert std.text.join(bad, "\n") == ""
+    }
+}
+
+fn vp8() -> media_engine.Codec {
+    let feedback: Vec<interceptor.Feedback> = [interceptor.Feedback { kind: "ccm", parameter: "fir" }, interceptor.Feedback { kind: "nack" }, interceptor.Feedback { kind: "nack", parameter: "pli" }]
+    media_engine.Codec { mime_type: media_engine.MIME_VP8, clock_rate: 90000, feedback }
+}
+
+/// Offers a camera in these sizes, as Maya, or a place to see one, as Leo.
+fn World.offer_picture(mut w: World, i: u64, sizes: Vec<str>, wants: str) needs { blood_crypto.Native } fails { rtcerr.Error, blood_crypto.CryptoError } {
+    let at = w.browsers[i].connection.add_transceiver(.Video, if sizes.is_empty() { .RecvOnly } else { .SendOnly })?
+    for name in sizes { w.browsers[i].connection.add_layer(at, media_pipeline.track.TrackInfo { id: "c", stream_id: "c", codec: vp8(), rid: name.clone() }, blood_crypto.random_bytes(webrtc_peer.TRACK_RANDOM_BYTES)?)? }
+    let offer = w.browsers[i].connection.create_offer(webrtc_peer.OfferOptions {}, blood_crypto.random_bytes(ice.RANDOM_BYTES)?)?
+    w.browsers[i].connection.set_local_description(offer, w.at)?
+    let mid = w.browsers[i].connection.transceivers()[at].mid() ?? ""
+    w.browsers[i].offers += 1
+    let sends = if sizes.is_empty() { "" } else { "{\"mid\":\"$mid\",\"track\":\"camera\",\"muted\":false}" }
+    let wanted = if sizes.is_empty() { "{\"mid\":\"$mid\",\"track\":\"$wants\"}" } else { "" }
+    w.say(i, "{\"type\":\"offer\",\"id\":${w.browsers[i].offers},\"sdp\":${std.json.encode(offer.sdp)},\"sends\":[$sends],\"wants\":[$wanted]}")
+    let all = w.told(i, "answer")
+    if all.is_empty() { return }
+    let v = std.json.Value.parse(all[all.len() - 1]) ?? std.json.Value.Null
+    if v.get_view("sdp") is .Some(sdp) { w.browsers[i].connection.set_remote_description(jsep.SessionDescription { kind: .Answer, sdp: sdp.as_str() ?? "" }, w.at)? }
+    w.settle()
+}
+
+/// Sends a picture of one size: a letter to know it by, and whether it needs no other.
+fn World.show_picture(mut w: World, layer: u64, number: u16, letter: u8, is_whole: bool) needs { blood_crypto.Native } {
+    let at = w.browsers[0].connection.transceivers().find_index({ t => t.kind() == .Video }) ?? return
+    let bound = try w.browsers[0].connection.binding(at, layer)
+    if bound is .Ok(b) {
+        let packet = rtp.Packet { header: rtp.Header { payload_type: b.format.payload_type, sequence_number: number, timestamp: number.to_u32() * 3000, ssrc: b.ssrc, marker: true }, payload: [0x10, if is_whole { 0 } else { 1 }, letter] }
+        let one = media_pipeline.track.PacketBuffer.new()
+        media_pipeline.track.TrackWriter.write_rtp(mut one, 0, packet, w.at) ?? ()
+        w.browsers[0].connection.write_packets(one, w.at) ?? ()
+    }
+    w.settle()
+}
+
+fn World.saw(w: World, letter: u8) -> bool { w.browsers[1].got.any({ g => g.1.len() == 3 && g.1[2] == letter }) }
+
+test "a viewer gets the size they ask for, from a whole picture on, and the other one when it's all there is" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(3, 2)?
+        let went: Option<bool> = try {
+            for person in ["maya", "leo"] { let _ = w.show(signed("demo", "k", person, "", w)?)? }
+            w.offer_picture(0, ["s", "l"], "")?
+            true
+        }
+        let all = w.told(0, "answer")
+        assert went == .Some(true) && all.len() == 1
+        let v = std.json.Value.parse(all[0]) ?? std.json.Value.Null
+        let camera = if v.get_view("tracks") is .Some(t) && t.get_view("camera") is .Some(id) { id.as_str() ?? "" } else { "" }
+        let wanted: Option<bool> = try { w.offer_picture(1, [], camera)?; w.pass(2); true }
+        assert wanted == .Some(true)
+        // The large one is wanted, and only a whole one can begin.
+        w.show_picture(0, 1, 65, true)
+        w.show_picture(1, 1, 66, false)
+        w.show_picture(1, 2, 67, true)
+        w.show_picture(1, 3, 68, false)
+        w.show_picture(0, 2, 69, true)
+        assert !w.saw(66) && w.saw(67) && w.saw(68) && !w.saw(69)
+        // The small one, once it's whole. Until then the large one goes on.
+        w.say(1, "{\"type\":\"quality\",\"track\":\"$camera\",\"size\":\"small\"}")
+        w.show_picture(0, 3, 70, false)
+        w.show_picture(1, 4, 71, false)
+        w.show_picture(0, 4, 72, true)
+        w.show_picture(1, 5, 73, false)
+        assert !w.saw(70) && w.saw(71) && w.saw(72) && !w.saw(73)
+        // Nothing at all.
+        w.say(1, "{\"type\":\"quality\",\"track\":\"$camera\",\"size\":\"none\"}")
+        w.show_picture(0, 5, 74, true)
+        w.show_picture(1, 6, 75, true)
+        assert !w.saw(74) && !w.saw(75)
+        // Large again, but the browser has stopped sending that one.
+        w.say(1, "{\"type\":\"quality\",\"track\":\"$camera\",\"size\":\"large\"}")
+        w.pass(2)
+        w.show_picture(0, 6, 76, true)
+        w.show_picture(0, 7, 77, false)
+        assert w.saw(76) && w.saw(77)
+        w.show_picture(1, 7, 78, true)
+        w.show_picture(0, 8, 79, false)
+        assert w.saw(78) && !w.saw(79)
+        (move w).end()
+    }
+}
+
+test "a camera in sizes of other names is refused" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        for list in ["a b", "s l m", "s x"] {
+            let sizes = list.split(" ")
+            let w = new_world(3, 2)?
+            let went: Option<bool> = try { let _ = w.show(signed("demo", "k", "maya", "", w)?)?; w.offer_picture(0, [n.clone() for n in sizes], "")?; true }
+            assert went is .Some(_) && w.code(0) == "bad-offer"
+            (move w).end()
+        }
+    }
+}

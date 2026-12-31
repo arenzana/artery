@@ -1,0 +1,55 @@
+/// Sending the last flight of a handshake again. Whole connections are tested with the calls.
+namespace artery.media
+
+const MS: u64 = 1_000_000
+
+test "a flight is sent again a few times, each time later, and then no more" {
+    let f = Flight {}
+    f.add([22, 1], 0)
+    f.add([22, 2], 0)
+    assert f.again(49 * MS).is_empty()
+    let times: Vec<u64> = []
+    let now: u64 = 0
+    while f.due != std.u64.MAX && times.len() < 100 {
+        now = f.due
+        let again = f.again(now)
+        assert again == [[22u8, 1].to_vec(), [22u8, 2].to_vec()]
+        times.push(now / MS)
+    }
+    assert times == [50, 150, 350, 750, 1150, 1550]
+}
+
+test "what's sent after an answer is another flight, and none grows without end" {
+    let f = Flight {}
+    f.add([22, 1], 0)
+    f.is_heard = true
+    f.add([22, 2], 10 * MS)
+    assert f.again(60 * MS) == [[22u8, 2].to_vec()]
+    for n in 0..1000 { f.add([22, 3], n * MS) }
+    assert f.datagrams.len() <= MAX_FLIGHT
+}
+
+test "tells DTLS from the rest by its first byte" {
+    for (byte, is) in [(0u8, false), (19, false), (20, true), (22, true), (63, true), (64, false), (128, false)] { assert is_dtls([byte, 1]) == is }
+    assert !is_dtls([])
+}
+
+test "counts the sections of a description" { assert sections_in("v=0\r\nm=audio 9 x\r\na=m=\r\nm=video") == 2 && sections_in("") == 0 }
+
+test "an answer keeps to the extensions of each section of its offer" {
+    let offer = "v=0\r\nm=video 9 x\r\na=extmap:3 urn:mid\r\na=extmap:5/sendonly urn:rid\r\nm=video 9 x\r\na=extmap:3 urn:mid\r\n"
+    let answer = "v=0\r\na=extmap-allow-mixed\r\nm=video 9 x\r\na=extmap:3 urn:mid\r\na=extmap:5 urn:rid\r\nm=video 9 x\r\na=extmap:3 urn:mid\r\na=extmap:5 urn:rid\r\na=sendonly\r\n"
+    assert only_offered(answer, offer) == "v=0\r\na=extmap-allow-mixed\r\nm=video 9 x\r\na=extmap:3 urn:mid\r\na=extmap:5 urn:rid\r\nm=video 9 x\r\na=extmap:3 urn:mid\r\na=sendonly\r\n"
+}
+
+test "any two descriptions at all can be compared, and never trap" {
+    verify.property(seed: 13, trials: 10_000) { mut t =>
+        let texts: Vec<str> = []
+        for _ in 0..2 {
+            let text = ""
+            for _ in 0..t.pick(16) { text.push(["m=", "a=extmap:", "1 ", "urn:x", "\r\n", "\n", " ", "é", "/", "\r"][t.pick(10)]) }
+            texts.push(text)
+        }
+        only_offered(texts[0], texts[1]).len() <= texts[0].len() * 2 + 2
+    }
+}

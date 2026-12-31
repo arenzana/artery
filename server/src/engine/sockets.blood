@@ -1,0 +1,502 @@
+/// The one thread that owns every socket: the media port and each browser's WebSocket. Everything that happens in a call
+/// happens here, one thing after another, so nothing has to be locked.
+namespace artery.engine
+
+/// How much a browser may leave unread before it's dropped. It connects again and is told how things are.
+const MAX_UNREAD: u64 = 1_048_576
+/// The silence after which a WebSocket is pinged, and that after which it's taken for lost.
+const PING_AFTER_NS: u64 = 10_000_000_000
+const LOST_AFTER_NS: u64 = 20_000_000_000
+/// How long a browser has to answer a close.
+const CLOSE_WITHIN_NS: u64 = 3_000_000_000
+/// The most WebSockets at once, so that a crowd of strangers leaves descriptors for the rest.
+const MAX_PEERS: u64 = 4096
+/// How many more are told that there's no room, rather than just cut off.
+const MAX_REFUSED: u64 = 256
+/// The most WebSockets at once from one address, or from one network of IPv6, which is what one customer gets there.
+const MAX_FROM_ONE: u64 = 100
+/// How often it's worked out how busy this thread is.
+const WINDOW_NS: u64 = 250_000_000
+const READ_BYTES: u64 = 65_536
+/// How many datagrams are read before WebSockets and timers have a turn.
+const TURN: u64 = 256
+
+/// The tokens of the engine's own. Those of WebSockets count up from 1.
+pub const WAKE: u64 = 0xffff_ffff_ffff_ffff
+const MEDIA: u64 = 0xffff_ffff_ffff_fffe
+const MEDIA_V6: u64 = 0xffff_ffff_ffff_fffd
+
+const ACCEPT: u64 = 0xffff_ffff_ffff_fff0
+
+/// The media port's sockets, as numbers, since only those can go to another thread. Each family has one of its own, so that
+/// addresses look the same as in the settings.
+pub struct Ports { priv v4: i32, priv v6: Option<i32>, priv listeners: Vec<i32> }
+
+fn open_one(address: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let f = std.sys.Net.socket(address.family(), .Datagram)?
+    errdefer std.sys.Net.close_quiet(move f)
+    if address.is_v6() { std.sys.Net.set_v6_only(f, true)? }
+    std.sys.Net.bind(f, address)?
+    std.sys.Net.set_nonblocking(f, true)?
+    std.os.into_raw(move f)
+}
+
+fn listen_one(address: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let f = std.sys.Net.listen(address, std.sys.ListenOptions { v6_only: if address.is_v6() { .Some(true) } else { .None } })?
+    errdefer std.sys.Net.close_quiet(move f)
+    std.sys.Net.set_nonblocking(f, true)?
+    std.os.into_raw(move f)
+}
+
+/// Opens the media port, and the one for TCP if there is one. IPv6 only when browsers are told of an address of it, as not
+/// every machine has it.
+pub fn Ports.open(port: u16, tcp: Option<u16>, has_v6: bool) -> Ports needs { std.sys.Net } fails { std.sys.IoError } {
+    let ports = Ports { v4: open_one(std.sys.SocketAddr.unspecified(port))?, v6: .None, listeners: [] }
+    errdefer ports.close()
+    if has_v6 { ports.v6 = .Some(open_one(std.sys.SocketAddr.unspecified_v6(port))?) }
+    if tcp is .Some(p) {
+        ports.listeners.push(listen_one(std.sys.SocketAddr.unspecified(p))?)
+        if has_v6 { ports.listeners.push(listen_one(std.sys.SocketAddr.unspecified_v6(p))?) }
+    }
+    ports
+}
+
+pub fn Ports.close(p: Ports) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(p.v4))
+    if p.v6 is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    for raw in p.listeners { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// What a WebSocket that went without a close is said to have ended with.
+const LOST: u16 = 1006
+
+pub enum Order {
+    /// A WebSocket whose upgrade was answered, what its browser had sent after it already, and a number for the address it
+    /// came from, or 0 when that isn't known.
+    Join { fd: i32, early: Vec<u8>, from: u64 }
+    Ask { number: u64, caller: Option<Caller>, ask: Ask }
+    Stop
+}
+
+/// An answer, with the number of what was asked.
+pub struct Answered { pub number: u64, pub reply: Reply }
+
+struct Peer {
+    fd: i32
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    parts: Option<std.bytes.Bytes> = .None
+    heard: u64
+    pinged: bool = false
+    /// Once a close was sent, when to stop waiting for the browser's.
+    closing: Option<u64> = .None
+    writable: bool = false
+    from: u64 = 0
+}
+
+/// What to do with a WebSocket after a step.
+@derive(Copy, Eq)
+enum Next { Keep, Gone { code: u16 } }
+
+fn send_close(mut p: Peer, code: u16, now: u64) {
+    if p.closing is .Some(_) { return }
+    let body = std.bytes.Bytes.new()
+    if code != 1005 { body.push_u16_be(code) }
+    http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_CLOSE, body.view_of(), .None)
+    p.closing = .Some(now + CLOSE_WITHIN_NS)
+}
+
+fn send_text(mut p: Peer, text: str) -> Next {
+    if p.closing is .Some(_) { return .Keep }
+    http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None)
+    if p.tx.len() > MAX_UNREAD { .Gone(LOST) } else { .Keep }
+}
+
+fn close_code(payload: [u8]) -> u16 { if payload.len() < 2 { 1005 } else { payload[0].to_u16() * 256 + payload[1].to_u16() } }
+
+/// Takes each whole frame out of what arrived, and adds whole texts to `said`.
+fn take(mut p: Peer, mut said: Vec<str>, now: u64) -> Next {
+    loop {
+        match http.ws_decode_frame(p.rx.view_of(), artery.protocol.MAX_MESSAGE) {
+            .Incomplete => return .Keep
+            .TooLarge { .. } => { send_close(mut p, 1009, now); p.rx.clear(); return .Keep }
+            .Malformed => { send_close(mut p, 1002, now); p.rx.clear(); return .Keep }
+            .Frame { frame, consumed } => {
+                p.rx.consume(consumed)
+                // Browsers mask what they send, and so does every other client that's right.
+                if !frame.masked { send_close(mut p, 1002, now); p.rx.clear(); return .Keep }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let code = close_code(frame.payload)
+                    if p.closing is .None { send_close(mut p, code, now) }
+                    // It goes once the answer is written.
+                    p.closing = .Some(now)
+                    return .Gone(code)
+                }
+                if p.closing is .Some(_) { continue }
+                if frame.opcode == http.WS_OPCODE_PING {
+                    http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_PONG, frame.payload, .None)
+                    if p.tx.len() > MAX_UNREAD { return .Gone(LOST) }
+                } else if frame.opcode != http.WS_OPCODE_PONG {
+                    if !gather(mut p, frame, mut said, now) { p.rx.clear(); return .Keep }
+                }
+            }
+        }
+    }
+}
+
+/// Adds a frame to the message it's part of. False once it closed the socket.
+fn gather(mut p: Peer, frame: http.WsFrame, mut said: Vec<str>, now: u64) -> bool {
+    if frame.opcode == http.WS_OPCODE_BINARY { send_close(mut p, 1003, now); return false }
+    let first = frame.opcode == http.WS_OPCODE_TEXT
+    if first == (p.parts is .Some(_)) { send_close(mut p, 1002, now); return false }
+    let whole = std.mem.take(mut p.parts) ?? std.bytes.Bytes.new()
+    if whole.len() + frame.payload.len() > artery.protocol.MAX_MESSAGE { send_close(mut p, 1009, now); return false }
+    whole.push_bytes(frame.payload)
+    if !frame.fin { p.parts = .Some(move whole); return true }
+    let text = whole.to_str() catch { std.Malformed { .. } => { send_close(mut p, 1007, now); return false } }
+    said.push(move text)
+    true
+}
+
+fn interest(p: Peer) -> std.sys.Interest {
+    let read = std.sys.Interest.of(.Readable)
+    if p.writable { read.with(.Writable) } else { read }
+}
+
+/// Writes what the socket will take now, and asks to hear when it takes more.
+fn flush(id: u64, mut p: Peer, mut poll: std.sys.Poller) -> Next needs { std.sys.Poll, std.sys.Net } {
+    let f = std.os.from_raw(p.fd)
+    let ok = loop {
+        if p.tx.is_empty() { break true }
+        match (try std.sys.Net.send_from(f, p.tx, 0)) {
+            .Ok(0) => break false
+            .Ok(n) => p.tx.consume(n)
+            .Err(e) => { if e.is_interrupted() { continue }; break e.kind is .WouldBlock }
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if !ok { return .Gone(LOST) }
+    let more = !p.tx.is_empty()
+    if more != p.writable {
+        p.writable = more
+        if (try std.sys.Poll.modify(mut poll, p.fd, std.sys.Token { raw: id }, interest(p))) is .Err(_) { return .Gone(LOST) }
+    }
+    .Keep
+}
+
+linear struct Engine {
+    core: Core
+    peers: Map<u64, Peer>
+    ports: Ports
+    /// Media over TCP, by number.
+    streams: Map<u64, Stream>
+    last_stream: u64
+    last: u64
+    /// How many WebSockets there are from each address.
+    crowds: Map<u64, u64>
+}
+
+/// Counts one more or one fewer WebSocket from an address.
+fn Engine.count(mut e: Engine, from: u64, is_new: bool) {
+    if from == 0 { return }
+    let now = e.crowds.get_cloned(from) ?? 0
+    let after = if is_new { now + 1 } else { now.saturating_sub(1) }
+    if after == 0 { let _ = e.crowds.remove(from) } else { e.crowds.insert(from, after) }
+}
+
+/// How much of its time a thread spends working, in thousandths, over about a second.
+@derive(Copy)
+struct Pace { began: u64, idle: u64 = 0, busy: u64 = 0 }
+
+fn Pace.rested(mut p: Pace, from: u64, until: u64) {
+    p.idle += until.saturating_sub(from)
+    let passed = until.saturating_sub(p.began)
+    if passed < WINDOW_NS { return }
+    let now = passed.saturating_sub(p.idle) * 1000 / passed
+    p.busy = (p.busy * 3 + now) / 4
+    p.began = until
+    p.idle = 0
+}
+
+/// Puts a WebSocket back after a step, once what it's owed is written, or lets it go.
+fn Engine.settle(mut e: Engine, id: u64, move p: Peer, next: Next, now: Now, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, blood_crypto.Native } {
+    let wrote = flush(id, mut p, mut poll)
+    let after = if next is .Keep { wrote } else { next }
+    if after is .Gone { code } {
+        std.sys.Poll.deregister(mut poll, p.fd) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(p.fd))
+        e.count(p.from, false)
+        // A page that closes says 1001. One whose network went says nothing at all, and is waited for.
+        e.core.closed(id, code == artery.protocol.CLOSE_NORMAL || code == artery.protocol.CLOSE_AWAY, now)
+        return
+    }
+    e.peers.insert(id, move p)
+}
+
+fn Engine.hear(mut e: Engine, id: u64, now: Now, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, blood_crypto.Native } {
+    let .Some(p) = e.peers.remove(id) else { return }
+    let f = std.os.from_raw(p.fd)
+    let got = try std.sys.Net.recv_upto(f, mut p.rx, READ_BYTES)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(0) => e.settle(id, move p, .Gone(LOST), now, mut poll)
+        .Ok(_) => { p.heard = now.mono; p.pinged = false; e.pass_on(id, move p, now, mut poll) }
+        .Err(why) => e.settle(id, move p, if why.kind is .WouldBlock || why.is_interrupted() { Next.Keep } else { Next.Gone(LOST) }, now, mut poll)
+    }
+}
+
+/// Gives the core what a browser said, and keeps the socket or lets it go.
+fn Engine.pass_on(mut e: Engine, id: u64, move p: Peer, now: Now, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, blood_crypto.Native } {
+    let said: Vec<str> = []
+    let next = take(mut p, mut said, now.mono)
+    let is_open = p.closing is .None || next is .Gone(_)
+    for text in said { if is_open { e.core.heard(id, text, now) } }
+    e.settle(id, move p, next, now, mut poll)
+}
+
+/// Does what the core asked for.
+fn Engine.obey(mut e: Engine, now: Now, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, blood_crypto.Native } {
+    // Letting go of a socket can ask for more, though never forever: each round has fewer sockets.
+    while !e.core.todo.is_empty() {
+        for d in move std.mem.take(mut e.core.todo) {
+            match move d {
+                .Say { socket, text } => if e.peers.remove(socket) is .Some(p) { let next = send_text(mut p, text); e.settle(socket, move p, next, now, mut poll) }
+                .Close { socket, code } => if e.peers.remove(socket) is .Some(p) { send_close(mut p, code, now.mono); e.settle(socket, move p, .Keep, now, mut poll) }
+            }
+        }
+    }
+    e.send_all(mut poll)
+}
+
+fn send_one(ports: Ports, s: artery.media.Sent) -> bool needs { std.sys.Net } {
+    // Only addresses that we listen on are ever offered, so without the socket there's nobody to send to.
+    let raw = if s.to.is_v6() { ports.v6 ?? return true } else { ports.v4 }
+    let f = std.os.from_raw(raw)
+    let sent = try std.sys.Net.send_to(f, s.to, s.packet)
+    let _ = std.os.into_raw(move f)
+    sent.is_ok()
+}
+
+fn Engine.send_all(mut e: Engine, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let touched: Vec<u64> = []
+    for s in std.mem.take(mut e.core.out) {
+        let went = if stream_of(s.to) is .Some(number) {
+            if e.streams.remove(number) is .Some(stream) {
+                let added = add_packet(mut stream.tx, s.packet)
+                e.streams.insert(number, move stream)
+                if !touched.contains(number) { touched.push(number) }
+                added
+            } else { true }
+        } else { send_one(e.ports, s) }
+        // A network that's full drops packets anyway, and media is made to bear it.
+        if went { e.core.counts.packets_out += 1; e.core.counts.bytes_out += s.packet.len() } else { e.core.counts.unsent += 1 }
+    }
+    for number in touched { if e.streams.remove(number) is .Some(stream) { e.put_back(number, move stream, true, mut poll) } }
+}
+
+fn Engine.read_media(mut e: Engine, is_v6: bool, mut buffer: std.bytes.Bytes, now: Now, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, blood_crypto.Native } {
+    let raw = if is_v6 { e.ports.v6 ?? return } else { e.ports.v4 }
+    for _ in 0..TURN {
+        buffer.clear()
+        let f = std.os.from_raw(raw)
+        let got = try std.sys.Net.recv_from(f, mut buffer, artery.media.MAX_DATAGRAM)
+        let _ = std.os.into_raw(move f)
+        match got {
+            // Nobody has an address like those we make up, so it's forged.
+            .Ok(info) => if stream_of(info.addr) is .None { let _ = e.core.packet(info.addr, buffer.view_of(), now) }
+            .Err(why) => if why.kind is .WouldBlock { return }
+        }
+        if e.core.out.len() >= 64 { e.send_all(mut poll) }
+    }
+}
+
+/// Takes the connections that wait at a port for media over TCP.
+fn Engine.accept_streams(mut e: Engine, listener: i32, now: Now, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..TURN {
+        let f = std.os.from_raw(listener)
+        let got = try std.sys.Net.accept_nonblocking(f)
+        let _ = std.os.into_raw(move f)
+        let .Ok(taken) = move got else { return }
+        // A crowd of strangers can't keep others out: the oldest of them makes room.
+        let strange: Vec<(u64, u64)> = []
+        e.streams.for_each { n, s => if s.whose is .None { strange.push((s.opened, n)) } }
+        if strange.len() >= MAX_STRANGE || e.streams.len() >= MAX_STREAMS {
+            strange.sort()
+            if strange.is_empty() { std.sys.Net.close_quiet(move taken); continue }
+            e.drop_stream(strange[0].1, mut poll)
+        }
+        e.last_stream = (e.last_stream + 1) % MAX_NUMBER
+        let raw = std.os.into_raw(move taken)
+        let registered = try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: STREAMS + e.last_stream }, std.sys.Interest.of(.Readable))
+        if registered.is_err() || e.streams.get_view(e.last_stream) is .Some(_) { std.sys.Net.close_quiet(std.os.from_raw(raw)); continue }
+        e.streams.insert(e.last_stream, Stream { fd: raw, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), opened: now.mono, heard: now.mono })
+    }
+}
+
+fn Engine.drop_stream(mut e: Engine, number: u64, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if e.streams.remove(number) is .Some(s) { e.put_back(number, move s, false, mut poll) }
+}
+
+/// Writes what a connection will take, and keeps it, or lets it go when it's over.
+fn Engine.put_back(mut e: Engine, number: u64, move s: Stream, was_open: bool, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let is_open = was_open
+    let f = std.os.from_raw(s.fd)
+    while is_open && !s.tx.is_empty() {
+        match (try std.sys.Net.send_from(f, s.tx, 0)) {
+            .Ok(0) => is_open = false
+            .Ok(n) => s.tx.consume(n)
+            .Err(why) => { if why.is_interrupted() { continue }; is_open = why.kind is .WouldBlock; break }
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    let more = !s.tx.is_empty()
+    if is_open && more != s.writable {
+        s.writable = more
+        let read = std.sys.Interest.of(.Readable)
+        is_open = (try std.sys.Poll.modify(mut poll, s.fd, std.sys.Token { raw: STREAMS + number }, if more { read.with(.Writable) } else { read })).is_ok()
+    }
+    if is_open { e.streams.insert(number, move s); return }
+    std.sys.Poll.deregister(mut poll, s.fd) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(s.fd))
+}
+
+/// Reads from a connection, and gives the calls each packet as if it had come from the address that stands for it.
+fn Engine.read_stream(mut e: Engine, number: u64, now: Now, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, blood_crypto.Native } {
+    let .Some(s) = e.streams.remove(number) else { return }
+    let f = std.os.from_raw(s.fd)
+    let got = try std.sys.Net.recv_upto(f, mut s.rx, READ_BYTES)
+    let _ = std.os.into_raw(move f)
+    let is_open = match got { .Ok(n) => n > 0, .Err(why) => why.kind is .WouldBlock || why.is_interrupted() }
+    let packets: Vec<Vec<u8>> = []
+    loop {
+        match next_packet(mut s.rx) {
+            .Ok(.Some(packet)) => packets.push(packet)
+            .Ok(.None) => break
+            .Err(_) => { is_open = false; break }
+        }
+    }
+    if !packets.is_empty() { s.heard = now.mono }
+    let newly = false
+    for packet in packets {
+        let whose = e.core.packet(stand_in(number), packet, now)
+        if s.whose is .None && whose is .Some(_) { s.whose = whose; newly = true }
+    }
+    // Nobody needs many: a browser has one, and one more while it finds a new way. The oldest goes.
+    if newly {
+        let same: Vec<(u64, u64)> = []
+        e.streams.for_each { n, other => if other.whose == s.whose { same.push((other.opened, n)) } }
+        same.sort()
+        if same.len() >= MAX_EACH { e.drop_stream(same[0].1, mut poll) }
+    }
+    // What it's sent now finds it where it belongs.
+    e.put_back(number, move s, is_open, mut poll)
+}
+
+/// Pings the quiet, and lets go of those that are lost or never answered a close.
+fn Engine.sweep(mut e: Engine, now: Now, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, blood_crypto.Native } {
+    let over: Vec<u64> = []
+    e.streams.for_each { n, s => if now.mono >= s.heard + SILENT_NS || (s.whose is .None && now.mono >= s.opened + NAMED_WITHIN_NS) { over.push(n) } }
+    for n in over { e.drop_stream(n, mut poll) }
+    for id in e.peers.keys_view().to_vec() {
+        let .Some(p) = e.peers.remove(id) else { continue }
+        let quiet = now.mono.saturating_sub(p.heard)
+        let next = if p.closing is .Some(until) && until <= now.mono { Next.Gone(LOST) } else if quiet >= LOST_AFTER_NS { Next.Gone(LOST) } else {
+            if quiet >= PING_AFTER_NS && !p.pinged && p.closing is .None { p.pinged = true; http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_PING, b"", .None) }
+            Next.Keep
+        }
+        e.settle(id, move p, next, now, mut poll)
+    }
+}
+
+fn read_clock() -> Now needs { std.sys.Clock } { Now { mono: std.sys.Clock.now(), unix: std.num.max(std.sys.Clock.wall().ns, 0).to_u64() } }
+
+/// Runs until it's told to stop, and then says goodbye to everyone.
+pub fn run(move core: Core, ports: Ports, orders: std.sync.Channel<Order>, answers: std.sync.Sink<Answered>, events: std.sync.Sink<Happened>, mut poll: std.sys.Poller)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, blood_crypto.Native } fails { std.sys.IoError }
+{
+    let e = Engine { core: move core, peers: Map.new(), ports: ports.clone(), streams: Map.new(), last_stream: 0, last: 0, crowds: Map.new() }
+    let pace = Pace { began: std.sys.Clock.now() }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let buffer = std.bytes.Bytes.with_capacity(artery.media.MAX_DATAGRAM)
+    let watched: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register(mut poll, ports.v4, std.sys.Token { raw: MEDIA }, std.sys.Interest.of(.Readable))?
+        if ports.v6 is .Some(raw) { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: MEDIA_V6 }, std.sys.Interest.of(.Readable))? }
+        for i in 0..ports.listeners.len() { std.sys.Poll.register(mut poll, ports.listeners[i], std.sys.Token { raw: ACCEPT + i }, std.sys.Interest.of(.Readable))? }
+    }
+    let swept: u64 = 0
+    let is_stopping = watched.is_err()
+    while !is_stopping {
+        ready.clear()
+        let before = std.sys.Clock.now()
+        // Never less than a millisecond, so that a timer that's stuck can't keep the processor busy.
+        let wait = std.num.max(e.core.due().saturating_sub(before), 1_000_000)
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait)) ?? 0
+        let now = read_clock()
+        pace.rested(before, now.mono)
+        e.core.busy = pace.busy
+        while orders.try_recv() is .Ok(o) {
+            match move o {
+                .Join { fd, early, from } => e.welcome(fd, early, from, now, mut poll)
+                .Ask { number, caller, ask } => { let reply = e.core.answer(caller, ask, now); let _ = answers.try_send(Answered { number, reply }) }
+                .Stop => is_stopping = true
+            }
+            e.obey(now, mut poll)
+        }
+        for ev in ready {
+            if ev.token.raw == WAKE { continue }
+            if ev.token.raw == MEDIA || ev.token.raw == MEDIA_V6 { e.read_media(ev.token.raw == MEDIA_V6, mut buffer, now, mut poll) }
+            else if ev.token.raw >= ACCEPT { e.accept_streams(ports.listeners[ev.token.raw - ACCEPT], now, mut poll) }
+            else if ev.token.raw >= STREAMS {
+                let number = ev.token.raw - STREAMS
+                if ev.readable || ev.hangup || ev.error { e.read_stream(number, now, mut poll) }
+                else if e.streams.remove(number) is .Some(s) { e.put_back(number, move s, true, mut poll) }
+            }
+            else if ev.readable || ev.hangup || ev.error { e.hear(ev.token.raw, now, mut poll) }
+            else if ev.writable && e.peers.remove(ev.token.raw) is .Some(p) { e.settle(ev.token.raw, move p, .Keep, now, mut poll) }
+            e.obey(now, mut poll)
+        }
+        if e.core.due() <= now.mono { e.core.tick(now); e.obey(now, mut poll) }
+        if now.mono.saturating_sub(swept) >= 1_000_000_000 { swept = now.mono; e.sweep(now, mut poll); e.obey(now, mut poll) }
+        // A webhook that finds no room is lost, and the app hears of the gap from the count.
+        for h in std.mem.take(mut e.core.happened) { let _ = events.try_send(h.clone()) }
+    }
+    e.farewell(read_clock(), mut poll)
+    if watched is .Err(why) { fail why }
+}
+
+/// Takes a WebSocket over from the HTTP server.
+fn Engine.welcome(mut e: Engine, fd: i32, early: Vec<u8>, from: u64, now: Now, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, blood_crypto.Native } {
+    if e.peers.len() >= MAX_PEERS + MAX_REFUSED { std.sys.Net.close_quiet(std.os.from_raw(fd)); return }
+    e.last += 1
+    let id = e.last
+    let p = Peer { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), heard: now.mono, from }
+    p.rx.push_bytes(early)
+    if (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: id }, interest(p))) is .Err(_) { std.sys.Net.close_quiet(std.os.from_raw(fd)); return }
+    let is_crowded = e.peers.len() >= MAX_PEERS || (e.crowds.get_cloned(from) ?? 0) >= MAX_FROM_ONE
+    e.count(from, true)
+    if is_crowded {
+        // The calls never hear of it, so whatever it says goes nowhere.
+        e.core.counts.refusals += 1
+        let _ = send_text(mut p, artery.protocol.refusal("too-many-connections", "There are too many connections, at all or from one address"))
+        send_close(mut p, artery.protocol.CLOSE_LATER, now.mono)
+        e.settle(id, move p, .Keep, now, mut poll)
+        return
+    }
+    e.core.opened(id, now)
+    e.pass_on(id, move p, now, mut poll)
+}
+
+/// Closes everything, telling the browsers that the server is going away, so that they come back.
+fn Engine.farewell(move e: Engine, now: Now, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, blood_crypto.Native } {
+    let Engine { core, peers, ports, streams, .. } = move e
+    for id in peers.keys_view().to_vec() {
+        let .Some(p) = peers.remove(id) else { continue }
+        send_close(mut p, 1012, now.mono)
+        let _ = flush(id, mut p, mut poll)
+        std.sys.Poll.deregister(mut poll, p.fd) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(p.fd))
+    }
+    for s in (move core).close(now) { if stream_of(s.to) is .None { let _ = send_one(ports, s) } }
+    for number in streams.keys_view().to_vec() { if streams.remove(number) is .Some(s) { std.sys.Poll.deregister(mut poll, s.fd) ?? (); std.sys.Net.close_quiet(std.os.from_raw(s.fd)) } }
+    ports.close()
+}

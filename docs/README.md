@@ -1,12 +1,12 @@
 # Artery's documentation
 
-> Artery isn't built yet. These pages describe what it will do, and are what it's built to. The code for signing passes
-> and checking webhooks already works, since it's yours and not Artery's.
+> Calls, cameras, screens, the HTTP API and webhooks are built. **End-to-end encryption isn't**, and its page says so.
+> There's been no release, and nobody but its makers has reviewed it.
 
 **Start here**
 - [Getting started](getting-started.md): from nothing to two people talking
 - [How it works](how-it-works.md): what happens in a call, and who is trusted with what
-- [End-to-end encryption](encryption.md): post-quantum, what it hides, and what it doesn't
+- [End-to-end encryption](encryption.md): the design, and why it isn't built
 
 **Do something**
 - [Sign a pass](passes.md), in JavaScript, Python and Go
@@ -15,3 +15,6 @@
 
 **Look something up**
 - [API reference](api.md): the pass, `artery.js`, the HTTP API, webhooks, settings
+- [The protocol](PROTOCOL.md): the messages under `artery.js`, for making another client
+- [Security](SECURITY.md): what it's built on, what was reviewed, and what's known to be weak
+- [The trial](TRIAL.md): what was measured, and with what

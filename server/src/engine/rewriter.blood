@@ -1,0 +1,58 @@
+/// Keeps the numbers of a stream in one line while what feeds it changes. A receiver sees one stream for as long as its
+/// section lives, though somebody else may be sending in it by then, or the same person in another size.
+namespace artery.engine
+
+/// How many packets after a change a packet from before it can still turn up.
+const LATE: u64 = 2048
+
+@derive(Copy, Eq, Show)
+pub struct Rewriter {
+    /// What feeds the stream now, or nothing yet, or no longer.
+    priv source: Option<u64> = .None
+    priv sequence_shift: u16 = 0
+    priv timestamp_shift: u32 = 0
+    /// The newest numbers that went out, and when.
+    priv sequence: u16 = 0
+    priv timestamp: u32 = 0
+    priv at: u64 = 0
+    priv has_sent: bool = false
+    /// The first number of this source, and how many packets have come from it.
+    priv first: u16 = 0
+    priv count: u64 = 0
+}
+
+/// Whether `a` comes after `b`, among numbers that wrap around.
+@overflow(wrap)
+fn is_after(a: u16, b: u16) -> bool { a != b && a - b < 0x8000 }
+
+/// The numbers a packet goes out with, or none when it's from before what's being sent now.
+@overflow(wrap)
+pub fn Rewriter.next(mut r: Rewriter, source: u64, sequence: u16, timestamp: u32, clock_rate: u32, now: u64) -> Option<(u16, u32)> {
+    if r.source != .Some(source) {
+        // The clock goes on for as long as nothing was sent, so that a silence keeps its length.
+        let passed = if now > r.at { now - r.at } else { 0u64 }
+        let ticks = std.num.max(1u64, (passed / 1_000_000) * (clock_rate.to_u64() / 1000))
+        // It begins in the lower half, so that it can't wrap around before a receiver has seen it, who then couldn't decrypt
+        // the rest (RFC 3711, 3.3.1).
+        let next_sequence: u16 = if r.has_sent { r.sequence + 1 } else { sequence & 0x7fff }
+        let next_timestamp: u32 = if r.has_sent { r.timestamp + (ticks & 0xffff_ffff).to_u32() } else { timestamp }
+        r.source = .Some(source)
+        r.sequence_shift = next_sequence - sequence
+        r.timestamp_shift = next_timestamp - timestamp
+        r.first = sequence
+        r.count = 0
+    } else if r.count < LATE && is_after(r.first, sequence) { return .None }
+    r.count += 1
+    let out_sequence = sequence + r.sequence_shift
+    let out_timestamp = timestamp + r.timestamp_shift
+    if !r.has_sent || is_after(out_sequence, r.sequence) {
+        r.sequence = out_sequence
+        r.timestamp = out_timestamp
+        r.at = now
+        r.has_sent = true
+    }
+    .Some((out_sequence, out_timestamp))
+}
+
+/// Ends the source, so that what comes next follows on without a gap.
+pub fn Rewriter.pause(mut r: Rewriter) { r.source = .None }

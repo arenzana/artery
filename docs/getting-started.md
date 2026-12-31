@@ -1,23 +1,31 @@
 # Getting started
 
-> A design, not yet built: there's no image to pull.
+> There's no image to pull yet, so the first step builds one from this repository. Calls aren't
+> [encrypted end to end](encryption.md) yet either: Artery can hear them.
 
 By the end you'll have a page where two people can talk. You need Docker, and Node for the example's server.
 
 ## 1. Run Artery
 
-Make up a secret for your app and put it in `apps.json`:
+From this repository's folder:
+
+```sh
+docker build -t artery .
+```
+
+Then, in an empty folder of your own, make up a secret for your app and put it in `apps.json`:
 
 ```sh
 cat > apps.json <<EOF
 { "apps": [{ "key": "demo", "secret": "$(openssl rand -hex 32)" }] }
 EOF
-docker run --rm -p 7880:7880 -p 7882:7882/udp \
+docker run --rm -p 7880:7880 -p 7882:7882/udp -p 7882:7882/tcp \
   -v "$PWD/apps.json:/etc/artery/apps.json:ro" -e APPS_FILE=/etc/artery/apps.json \
-  -e PUBLIC_ORIGIN=http://localhost:7880 -e MEDIA_ADDRESSES=127.0.0.1 artery
+  -e MEDIA_ADDRESSES=127.0.0.1 artery
 ```
 
-`7880` is for your app and browsers, and `7882` is for sound and pictures.
+`7880` is for your app and browsers, and `7882` is for sound and pictures. Firefox sends no media to `127.0.0.1`, so for
+Firefox put your computer's address on your network in `MEDIA_ADDRESSES`.
 
 ## 2. Sign passes
 
@@ -33,8 +41,9 @@ const { key, secret } = JSON.parse(readFileSync("apps.json", "utf8")).apps[0];
 const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
 
 function pass(call, person, name) {
+  const now = Math.floor(Date.now() / 1000);
   const body = `${part({ alg: "HS256", typ: "JWT" })}.${part({
-    iss: key, call, sub: person, name, exp: Math.floor(Date.now() / 1000) + 300,
+    iss: key, call, sub: person, name, iat: now, exp: now + 300,
   })}`;
   return `${body}.${createHmac("sha256", secret).update(body).digest("base64url")}`;
 }
@@ -60,7 +69,7 @@ Save this as `index.html`:
 
   document.querySelector("button").onclick = async () => {
     const pass = await (await fetch("/pass")).text();
-    const call = await join(pass);
+    const call = await join(pass, { encryption: "transport" });
     call.addEventListener("track", ({ detail }) => document.body.append(detail.element));
     const list = () => {
       document.querySelector("ul").replaceChildren(

@@ -1,0 +1,41 @@
+/// Keeps the picture numbers of a VP8 stream in one line while its source changes, since a decoder takes a number from
+/// another stream for a loss. The rest of what's in a packet is left as it is.
+namespace artery.engine
+
+@derive(Copy, Eq, Show)
+pub struct Pictures {
+    priv source: Option<u64> = .None
+    priv id_shift: u16 = 0
+    priv base_shift: u8 = 0
+    /// The newest numbers that went out.
+    priv id: u16 = 0
+    priv base: u8 = 0
+    priv has_sent: bool = false
+}
+
+/// Whether a payload of VP8 begins a picture that needs no other (RFC 7741, 4.2 and 4.3).
+pub fn starts_picture(payload: [u8]) -> bool {
+    let read = try rtp.codecs.parse_vp8(payload)
+    let .Ok(d) = read else { return false }
+    d.starts_partition && d.partition == 0 && d.size < payload.len() && payload[d.size] & 1 == 0
+}
+
+/// Gives a payload of this source its numbers.
+@overflow(wrap)
+pub fn Pictures.number(mut p: Pictures, source: u64, mut payload: Vec<u8>) {
+    let read = try rtp.codecs.parse_vp8(payload)
+    let .Ok(d) = read else { return }
+    let .Some(id) = d.picture_id else { return }
+    let base = d.tl0_picture_index ?? 0
+    if p.source != .Some(source) {
+        p.id_shift = if p.has_sent { p.id + 1 - id } else { 0 }
+        p.base_shift = if p.has_sent { p.base + 1 - base } else { 0 }
+        p.source = .Some(source)
+    }
+    let (new_id, new_base) = ((id + p.id_shift) & 0x7fff, base + p.base_shift)
+    // It's there, so there are three bytes, or four when its first bit says that it's a long one.
+    let is_long = payload[2] & 0x80 != 0
+    if is_long { payload[2] = 0x80 | (new_id >> 8).to_u8(); payload[3] = (new_id & 0xff).to_u8() } else { payload[2] = (new_id & 0x7f).to_u8() }
+    if d.tl0_picture_index is .Some(_) { payload[if is_long { 4 } else { 3 }] = new_base }
+    if !p.has_sent || (new_id != p.id && ((new_id - p.id) & 0x7fff) < 0x4000) { p.id = new_id; p.base = new_base; p.has_sent = true }
+}

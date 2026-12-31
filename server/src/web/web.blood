@@ -1,0 +1,145 @@
+/// The HTTP side: the browser's half, the door to the WebSocket, the API for apps' servers, and whether it's up.
+namespace artery.web
+
+/// The most a request's body may be. The API's longest is a list of rights.
+pub const MAX_BODY: u64 = 4096
+
+const JOIN: u32 = 1
+const SCRIPT: u32 = 2
+const UP: u32 = 3
+const CALLS: u32 = 4
+const CALL: u32 = 5
+const END: u32 = 6
+const CHANGE: u32 = 7
+const REMOVE: u32 = 8
+
+/// Asks the engine, from a worker's thread.
+pub shareable service Engine {
+    /// None when it doesn't answer in time.
+    fn ask(move caller: Option<artery.engine.Caller>, move a: artery.engine.Ask) -> Option<artery.engine.Reply>
+    fn join(fd: i32, early: Vec<u8>, from: u64)
+}
+
+pub struct Here { pub script: str }
+
+pub fn refusal(status: u16, code: str, words: str) -> http.Response {
+    http.Response.text(status, "{\"error\":${std.json.encode(words)},\"code\":${std.json.encode(code)}}").with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+fn is_json(req: http.Request) -> bool { (req.header("Content-Type") ?? "").ascii_lower_str().starts_with("application/json") }
+
+/// An id in the address, without its escapes. Nothing when it isn't one.
+fn id_at(req: http.Request, at: u64) -> str {
+    let read: Result<str, std.Malformed> = try { std.text.from_utf8_slice(std.enc.percent_decode_bytes(std.bytes.of_str(req.param(at) ?? ""))?)? }
+    read.ok() ?? ""
+}
+
+fn asked(id: u32, req: http.Request) -> http.Response needs { Engine } {
+    if id == UP {
+        // The engine answers only while it's running, and it stops when the media port fails.
+        return if Engine.ask(.None, .Totals) is .Some(_) { http.Response.text(200, "ok") } else { http.Response.text(503, "The calls aren't being served") }
+    }
+    let caller = artery.engine.Caller { key: req.param(0) ?? "", secret: std.Redacted.new(req.bearer() ?? "") }
+    let call = id_at(req, 1)
+    let person = id_at(req, 2)
+    if id != CALLS && !artery.passes.is_id(call) { return refusal(400, "bad-call", "That can't be the id of a call") }
+    if (id == CHANGE || id == REMOVE) && !artery.passes.is_id(person) { return refusal(400, "bad-person", "That can't be the id of a person") }
+    let ask = match id {
+        CALLS => artery.engine.Ask.Calls
+        CALL => artery.engine.Ask.Call { call }
+        END => artery.engine.Ask.End { call }
+        REMOVE => artery.engine.Ask.Remove { call, person }
+        _ => {
+            if !is_json(req) { return refusal(415, "not-json", "The body has to be application/json") }
+            let .Some(can) = rights_in(req.body_bytes()) else { return refusal(400, "bad-rights", "The body has to be {\"can\": [...]}, with hear, voice, camera and screen") }
+            artery.engine.Ask.Change { call, person, can }
+        }
+    }
+    let .Some(reply) = Engine.ask(.Some(caller), move ask) else { return refusal(503, "not-answering", "The calls aren't being served") }
+    if reply.status == 204 { return http.Response.empty(204) }
+    let answer = http.Response.text(reply.status, reply.body.clone()).with_content_type("application/json").with_header("Cache-Control", "no-store")
+    if reply.status == 401 { answer.with_header("WWW-Authenticate", "Bearer") } else { answer }
+}
+
+/// The rights in a body, which has them and nothing else.
+pub fn rights_in(body: [u8]) -> Option<artery.passes.Rights> {
+    let read: Result<Option<artery.passes.Rights>, std.json.Bad> = try {
+        let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return .None }
+        let whole = std.json.Value.parse(text)?
+        if !whole.is_object() || whole.len() != 1 { return .None }
+        artery.passes.read_rights(std.json.Cursor.new(body).field("can")?)
+    }
+    read.ok() ?? .None
+}
+
+pub layer WorkerHandler.Server: http.WorkerHandler needs { Engine } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(asked(meta.route_id, req)) }
+}
+
+/// A number for whoever a proxy says it's asking for, or 0 without one. It's the last address, which is the one that the
+/// proxy saw itself: anybody can send the ones before. Of IPv6 only the first half counts, since one customer has at least
+/// all of the rest.
+pub fn origin_of(forwarded: Option<str>) -> u64 {
+    let .Some(all) = forwarded else { return 0 }
+    let parts = all.split(",")
+    let last = if parts.is_empty() { "" } else { parts[parts.len() - 1].trim() }
+    if (try std.sys.Ipv4Addr.parse(last)) is .Ok(ip) {
+        let bytes = ip.octets()
+        // No network of IPv6 begins with zeros, so this is nobody else's number.
+        return 0x1_0000_0000 + bytes[0].to_u64() * 0x100_0000 + bytes[1].to_u64() * 0x1_0000 + bytes[2].to_u64() * 0x100 + bytes[3].to_u64()
+    }
+    let .Ok(ip) = (try std.sys.Ipv6Addr.parse(last)) else { return 0 }
+    let bytes = ip.octets()
+    let number: u64 = 0
+    for i in 0..8 { number = number * 256 + bytes[i].to_u64() }
+    number
+}
+
+/// Answers the upgrade. Any page may ask, since it's the pass that lets somebody in, and never a cookie.
+fn upgraded(req: http.Request) -> http.Outcome {
+    let asks = (req.header("Upgrade") ?? "").ascii_lower_str() == "websocket" && req.header("Sec-WebSocket-Version") == .Some("13")
+    let key = req.header("Sec-WebSocket-Key") ?? ""
+    if !asks || key.len() != 24 { return .Reply(refusal(426, "not-a-websocket", "This address is for WebSockets").with_header("Upgrade", "websocket")) }
+    try {
+        let head = http.ResponseHead.new(101).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?.with_header("Sec-WebSocket-Accept", http.websocket_accept_key(key))?
+        .Upgrade { head, flight: http.FlightId.new(origin_of(req.header("X-Forwarded-For"))) }
+    } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Reply(refusal(500, "failed", "Something went wrong")) }
+}
+
+pub layer Exchange.Server(here: Here): http.Exchange needs { http.WorkerHandler, Engine } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v1/join", JOIN)?
+        b.add(.Get, "/artery.js", SCRIPT)?
+        b.add_with_plan(.Get, "/up", UP, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Get, "/v1/apps/{key}/calls", CALLS, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Get, "/v1/apps/{key}/calls/{call}", CALL, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Delete, "/v1/apps/{key}/calls/{call}", END, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Patch, "/v1/apps/{key}/calls/{call}/people/{person}", CHANGE, .Worker { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(.Delete, "/v1/apps/{key}/calls/{call}/people/{person}", REMOVE, .Worker { max_bytes: .Some(0) })?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == JOIN { return upgraded(req) }
+        // Modules from another site need its leave, and pages with strict isolation need the second line.
+        if meta.route_id == SCRIPT {
+            return .Reply(http.Response.text(200, here.script.clone()).with_content_type("text/javascript; charset=utf-8").with_header("Access-Control-Allow-Origin", "*").with_header("Cross-Origin-Resource-Policy", "cross-origin").with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff"))
+        }
+        if meta.route_id == http.NO_ROUTE { return .Reply(refusal(404, "not-found", "There's nothing at this address")) }
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+    /// The engine has the socket from here on.
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (_, fd, early) = http.DetachedConn.into_raw(move detached)
+        Engine.join(fd, early.view_of().to_vec(), flight.raw())
+        .None
+    }
+}
+
+/// The other port, which only says how much there is of everything.
+pub layer Exchange.Metrics: http.Exchange needs { Engine } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/metrics", 1)? }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id != 1 { return .Reply(refusal(404, "not-found", "There's nothing at this address")) }
+        let .Some(reply) = Engine.ask(.None, .Totals) else { return .Reply(refusal(503, "not-answering", "The calls aren't being served")) }
+        .Reply(http.Response.text(200, reply.body.clone()).with_content_type("text/plain; version=0.0.4"))
+    }
+}

@@ -1,0 +1,747 @@
+/// The calls: who's in them, what they send, and who gets it. It opens no socket and reads no clock. Texts and packets
+/// come in, and what's to be said, sent and closed comes out, so that tests can run whole calls in memory.
+namespace artery.engine
+
+/// How long somebody whose connection dropped is kept, so that nobody sees them leave.
+pub const GRACE_NS: u64 = 15_000_000_000
+/// How long a new connection has to show its pass.
+const PASS_WITHIN_NS: u64 = 10_000_000_000
+/// How many devices one person can be on in one call.
+const MAX_DEVICES: u64 = 4
+/// How many messages one connection may send at once, and how long each takes to be forgotten.
+const MAX_BURST: u64 = 100
+const MESSAGE_NS: u64 = 50_000_000
+/// How often what has no moment of its own is looked at.
+const SWEEP_NS: u64 = 250_000_000
+/// How long after a removal its passes could still be good: their longest life, and the difference between two clocks.
+const REMEMBER_S: i64 = artery.passes.MAX_LIFE + artery.passes.SKEW
+
+/// How busy the thread may be, in thousandths, before nobody new is let in. One thread carries every call, so past its limit
+/// all of them suffer at once.
+const FULL: u64 = 750
+/// What somebody new is taken to add until it shows, so that a crowd can't come in between two looks. It's what one person
+/// cost in calls of ten, in docs/TRIAL.md.
+const EXPECTED: u64 = 5
+/// How long that takes.
+const SHOWS_AFTER_NS: u64 = 1_500_000_000
+
+/// How long after its last packet a size still counts as being sent, and how often a whole picture is asked for at most.
+const ALIVE_NS: u64 = 1_000_000_000
+const ASK_NS: u64 = 500_000_000
+/// The names of the two sizes a browser can send of a picture.
+const SMALL: str = "s"
+const LARGE: str = "l"
+
+/// The time, on a clock that only goes forward and as the time of day, both in nanoseconds.
+@derive(Copy)
+pub struct Now { pub mono: u64, pub unix: u64 }
+
+pub fn Now.seconds(n: Now) -> i64 { (n.unix / 1_000_000_000).to_i64() }
+fn Now.millis(n: Now) -> i64 { (n.unix / 1_000_000).to_i64() }
+
+/// What the engine is started with.
+pub struct Setup {
+    pub apps: Vec<artery.passes.App>
+    pub addresses: Vec<std.sys.SocketAddr>
+    /// Where browsers reach us over TCP, when UDP doesn't get through.
+    pub tcp: Vec<std.sys.SocketAddr> = []
+    pub certificate: artery.media.Certificate
+}
+
+/// What the owner of the sockets is to do.
+pub enum Do {
+    Say { socket: u64, text: str }
+    Close { socket: u64, code: u16 }
+}
+
+/// Something that happened, for webhooks.
+@derive(Eq, Show)
+pub struct Happened {
+    pub app: u64
+    pub what: str
+    pub call: str
+    /// When the call began and when this happened, in milliseconds since 1970.
+    pub began: i64
+    pub at: i64
+    pub count: u64
+    pub person: Option<str>
+    pub track: Option<str>
+}
+
+/// What a section of a browser's connection receives.
+struct Seat {
+    transceiver: u64
+    lane: Option<artery.media.Lane>
+    track: Option<u64>
+    numbers: Rewriter
+    /// For pictures: the size that's wanted, the one that's being sent, and their numbers.
+    size: artery.protocol.Size = .Large
+    layer: Option<u64> = .None
+    pictures: Pictures = Pictures {}
+}
+
+/// Stops sending for now. Pictures begin again only with a whole one.
+fn Seat.pause(mut s: Seat) { s.numbers.pause(); s.layer = .None }
+
+/// Where a track's packets go: a member, and one of their seats.
+@derive(Copy)
+struct Target { member: u64, seat: u64 }
+
+/// One size of a track: its name, when it last sent anything, and when a whole picture was last asked for.
+struct Layer { name: str, seen: Option<u64> = .None, asked: Option<u64> = .None }
+
+struct Track {
+    number: u64
+    id: str
+    kind: artery.protocol.Kind
+    muted: bool
+    transceiver: u64
+    targets: Vec<Target>
+    layers: Vec<Layer> = []
+}
+
+fn Layer.is_alive(l: Layer, now: u64) -> bool { if l.seen is .Some(at) { now < at + ALIVE_NS } else { false } }
+
+/// The size to send somebody who wants `size`: that one, or another while the browser doesn't send it, as browsers leave
+/// out the large one when their network or processor can't bear it.
+fn Track.goal(t: Track, size: artery.protocol.Size, now: u64) -> Option<u64> {
+    if size == .Nothing || t.layers.is_empty() { return .None }
+    let name: str = if size == .Small { SMALL } else { LARGE }
+    let wanted = t.layers.find_index({ l => l.name == name }) ?? 0
+    if t.layers[wanted].is_alive(now) { return .Some(wanted) }
+    .Some(t.layers.find_index({ l => l.is_alive(now) }) ?? wanted)
+}
+
+/// Somebody in a call, on one device. Its link is at the same place in `links`.
+struct Member {
+    number: u64
+    call: str
+    device: str
+    pass: artery.passes.Pass
+    can: artery.passes.Rights
+    token: str
+    socket: Option<u64>
+    /// When its connection dropped, if it has none now.
+    lost_at: Option<u64>
+    /// When they joined, in milliseconds since 1970.
+    joined: i64
+    /// The same on the clock that only goes forward.
+    since: u64
+    tracks: Vec<Track>
+    seats: Vec<Seat>
+}
+
+struct Call { app: u64, id: str, began: i64, members: Vec<u64>, count: u64 }
+
+/// A browser's WebSocket.
+@derive(Copy)
+struct Socket { member: Option<u64>, opened: u64, owes: u64 }
+
+/// What the app said about somebody, which passes signed before then don't change.
+@derive(Copy)
+struct Ruling { until: i64, removed_at: Option<i64>, can: Option<artery.passes.Rights>, can_at: i64 }
+
+/// Counts since the start, for `/metrics`.
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    pub packets_in: u64 = 0
+    pub bytes_in: u64 = 0
+    pub packets_out: u64 = 0
+    pub bytes_out: u64 = 0
+    /// Datagrams that the machine wouldn't take, as when its buffer was full.
+    pub unsent: u64 = 0
+    /// Datagrams that belong to nobody here.
+    pub strangers: u64 = 0
+    pub joins: u64 = 0
+    pub refusals: u64 = 0
+}
+
+pub linear struct Core {
+    priv setup: Setup
+    priv calls: std.SecureMap<str, Call>
+    priv members: Vec<Member>
+    priv links: Vec<artery.media.Link>
+    /// The places of the members by their numbers.
+    priv places: Map<u64, u64>
+    priv tokens: std.SecureMap<str, u64>
+    priv sockets: Map<u64, Socket>
+    priv rulings: std.SecureMap<str, Ruling>
+    priv router: ice.Router
+    priv last: u64
+    priv swept: u64
+    pub todo: Vec<Do>
+    pub out: Vec<artery.media.Sent>
+    pub happened: Vec<Happened>
+    pub counts: Counts
+    /// How much of the time the thread is working, in thousandths, as the owner of the sockets has it.
+    pub busy: u64
+}
+
+pub fn Core.new(setup: Setup) -> Core needs { std.sys.Random } fails { std.sys.IoError } {
+    let calls = std.SecureMap.new<str, Call>()?
+    let tokens = std.SecureMap.new<str, u64>()?
+    let rulings = std.SecureMap.new<str, Ruling>()?
+    let certificate = artery.media.Certificate { certificate: setup.certificate.certificate.clone(), key: std.Redacted.new(setup.certificate.key.expose().to_owned()) }
+    Core {
+        setup: Setup { apps: setup.apps.clone(), addresses: setup.addresses.clone(), tcp: setup.tcp.clone(), certificate }, calls, members: [], links: Vec.new_linear(), places: Map.new(), tokens, sockets: Map.new(), rulings, router: ice.Router.new()
+        last: 0, swept: 0, todo: [], out: [], happened: [], counts: Counts {}, busy: 0
+    }
+}
+
+/// Lets go of every connection, telling each browser.
+pub fn Core.close(move c: Core, now: Now) -> Vec<artery.media.Sent> needs { blood_crypto.Native } {
+    let Core { links, .. } = move c
+    let out: Vec<artery.media.Sent> = []
+    while links.try_pop() is .Some(link) { (move link).close(now.mono, mut out) }
+    links.drain_with { move link => (move link).close(now.mono, mut out) }
+    out
+}
+
+/// Ids can't hold a control character, so no two pairs come to the same key.
+fn key_of(app: u64, call: str) -> str { "$app\n$call" }
+fn person_key(app: u64, call: str, person: str) -> str { "$app\n$call\n$person" }
+
+fn random_name(bytes: u64) -> Option<str> needs { blood_crypto.Native } {
+    let .Ok(random) = (try blood_crypto.random_bytes(bytes)) else { return .None }
+    .Some(std.enc.base64_str(random, .UrlNoPad))
+}
+
+fn Core.say(mut c: Core, socket: Option<u64>, move text: str) { if socket is .Some(s) { c.todo.push(.Say { socket: s, text: move text }) } }
+
+/// Tells everyone in a call, but for one member.
+fn Core.tell(mut c: Core, call: str, except: u64, text: str) {
+    let numbers = if c.calls.get_view_str(call) is .Some(found) { found.members.clone() } else { return }
+    for n in numbers {
+        if n == except { continue }
+        if c.places.get_cloned(n) is .Some(at) { let socket = c.members[at].socket; c.say(socket, text.clone()) }
+    }
+}
+
+fn Core.note(mut c: Core, call: str, what: str, person: Option<str>, track: Option<str>, now: Now) {
+    let .Some(at) = c.calls.index_of_str_opt(call) else { return }
+    let made: Option<Happened> = .None
+    c.calls.with_value_mut(at) { mut found =>
+        found.count += 1
+        made = .Some(Happened { app: found.app, what: what.clone(), call: found.id.clone(), began: found.began, at: now.millis(), count: found.count, person: person.clone(), track: track.clone() })
+    }
+    if made is .Some(h) { c.happened.push(h.clone()) }
+}
+
+fn seen_track(t: Track) -> artery.protocol.TrackSeen { artery.protocol.TrackSeen { id: t.id.clone(), kind: t.kind.name(), muted: t.muted } }
+
+fn Member.seen(m: Member) -> artery.protocol.Seen {
+    let tracks: Vec<artery.protocol.TrackSeen> = []
+    for t in m.tracks { tracks.push(seen_track(t)) }
+    artery.protocol.Seen { device: m.device.clone(), person: m.pass.person.clone(), name: m.pass.name.clone(), data: m.pass.data.clone(), tracks }
+}
+
+/// Everyone in a call but one member.
+fn Core.others(c: Core, call: str, except: u64) -> Vec<artery.protocol.Seen> {
+    let people: Vec<artery.protocol.Seen> = []
+    if c.calls.get_view_str(call) is .Some(found) {
+        for n in found.members { if n != except && c.places.get_cloned(n) is .Some(at) { people.push(c.members[at].seen()) } }
+    }
+    people
+}
+
+/// A browser connected. It says nothing until its pass has come.
+pub fn Core.opened(mut c: Core, socket: u64, now: Now) { c.sockets.insert(socket, Socket { member: .None, opened: now.mono, owes: 0 }) }
+
+/// Its connection ended. `is_leaving` says that the browser meant it, as when its page closed.
+pub fn Core.closed(mut c: Core, socket: u64, is_leaving: bool, now: Now) needs { blood_crypto.Native } {
+    let .Some(gone) = c.sockets.remove(socket) else { return }
+    let .Some(number) = gone.member else { return }
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    if c.members[at].socket != .Some(socket) { return }
+    c.members[at].socket = .None
+    c.members[at].lost_at = .Some(now.mono)
+    if is_leaving { c.remove(number, now) }
+}
+
+fn Core.refuse(mut c: Core, socket: u64, code: str, words: str, close: u16) {
+    c.counts.refusals += 1
+    // Nothing it says after this counts.
+    c.sockets.remove(socket)
+    c.todo.push(.Say { socket, text: artery.protocol.refusal(code, words) })
+    c.todo.push(.Close { socket, code: close })
+}
+
+/// Whether the connection has said too much lately. Each message is forgotten after a while.
+fn Core.is_too_much(mut c: Core, socket: u64, now: Now) -> bool {
+    let .Some(s) = c.sockets.get_cloned(socket) else { return true }
+    let owes = std.num.max(s.owes, now.mono) + MESSAGE_NS
+    c.sockets.insert(socket, Socket { owes, ..s })
+    owes > now.mono + MAX_BURST * MESSAGE_NS
+}
+
+const TOO_FAST: artery.protocol.Bad = artery.protocol.Bad { why: "That was too many messages at once" }
+
+/// Takes a message of a browser's, which can be any text.
+pub fn Core.heard(mut c: Core, socket: u64, text: str, now: Now) needs { blood_crypto.Native } {
+    let .Some(s) = c.sockets.get_cloned(socket) else { return }
+    let read = if c.is_too_much(socket, now) { Result<artery.protocol.Said, artery.protocol.Bad>.Err(TOO_FAST) } else { try artery.protocol.read(text) }
+    let said = match read {
+        .Ok(said) => said
+        .Err(bad) => {
+            let (code, close) = if bad == TOO_FAST { ("too-fast", artery.protocol.CLOSE_LATER) } else { ("bad-message", artery.protocol.CLOSE_REFUSED) }
+            if s.member is .Some(number) { return c.expel(number, code, bad.why, close, now) }
+            return c.refuse(socket, code, bad.why, close)
+        }
+    }
+    let .Some(number) = s.member else {
+        return match said {
+            .Join { pass } => c.join(socket, pass, now)
+            .Resume { token } => c.resume(socket, token)
+            _ => c.refuse(socket, "no-pass", "The first message has to be a pass", artery.protocol.CLOSE_REFUSED)
+        }
+    }
+    match said {
+        .Join { .. } | .Resume { .. } => c.expel(number, "bad-message", "This connection has joined already", artery.protocol.CLOSE_REFUSED, now)
+        .Offer { id, sdp, sends, wants } => c.offer(socket, number, id, sdp, sends, wants, now)
+        .Mute { track, muted } => c.mute(number, track, muted)
+        .Quality { track, size } => c.resize(number, track, size, now)
+        .Leave => { c.remove(number, now); c.todo.push(.Close { socket, code: artery.protocol.CLOSE_NORMAL }) }
+        .Ping => c.say(.Some(socket), artery.protocol.pong())
+    }
+}
+
+/// What the app has said about somebody since their pass was signed: their rights now, or none if they were put out.
+fn Core.ruled(c: Core, pass: artery.passes.Pass) -> Option<artery.passes.Rights> {
+    let .Some(r) = c.rulings.get_view_str(person_key(pass.app, pass.call, pass.person)) else { return .Some(pass.can) }
+    // Within the same second nobody can say which came first, so the app's ruling does.
+    if r.removed_at is .Some(at) { if pass.issued <= at { return .None } }
+    if r.can is .Some(can) { if pass.issued <= r.can_at { return .Some(can) } }
+    .Some(pass.can)
+}
+
+/// Whether another person could be one too many for everyone.
+fn Core.is_full(c: Core, now: Now) -> bool {
+    let coming: u64 = 0
+    for m in c.members { if now.mono < m.since + SHOWS_AFTER_NS { coming += EXPECTED } }
+    c.busy + coming >= FULL
+}
+
+fn Core.join(mut c: Core, socket: u64, text: str, now: Now) needs { blood_crypto.Native } {
+    let pass = match try artery.passes.check(text, c.setup.apps, now.seconds()) {
+        .Ok(pass) => pass
+        .Err(why) => return c.refuse(socket, why.code(), why.words(), artery.protocol.CLOSE_REFUSED)
+    }
+    let .Some(can) = c.ruled(pass) else { return c.refuse(socket, "removed", "They were put out after this pass was signed", artery.protocol.CLOSE_REFUSED) }
+    if c.is_full(now) { return c.refuse(socket, "busy", "Artery has all the calls it can carry: try again later", artery.protocol.CLOSE_LATER) }
+    let key = key_of(pass.app, pass.call)
+    let max_people = c.setup.apps[pass.app].max_people
+    if c.calls.get_view_str(key) is .Some(call) {
+        if call.members.len() >= max_people { return c.refuse(socket, "call-full", "The call is full", artery.protocol.CLOSE_REFUSED) }
+    } else {
+        let running: u64 = 0
+        for call in c.calls.values_view() { if call.app == pass.app { running += 1 } }
+        if running >= c.setup.apps[pass.app].max_calls { return c.refuse(socket, "too-many-calls", "The app has as many calls as it may", artery.protocol.CLOSE_REFUSED) }
+    }
+    let devices = c.devices_of(key, pass.person).len()
+    if devices >= MAX_DEVICES { return c.refuse(socket, "too-many-devices", "They're in the call on too many devices", artery.protocol.CLOSE_REFUSED) }
+
+    // Everything that can fail comes before anything changes.
+    let number = c.last + 1
+    let opened: Option<artery.media.Link> = try artery.media.Link.open(number, c.setup.certificate, c.setup.addresses, c.setup.tcp, now.mono, now.unix)
+    let (device, token) = (random_name(9), random_name(24))
+    let .Some(link) = move opened else { return c.refuse(socket, "failed", "The connection couldn't be made", artery.protocol.CLOSE_LATER) }
+    let (.Some(device), .Some(token)) = (device, token) else {
+        let unsent: Vec<artery.media.Sent> = []
+        (move link).close(now.mono, mut unsent)
+        return c.refuse(socket, "failed", "The connection couldn't be made", artery.protocol.CLOSE_LATER)
+    }
+    c.last = number
+    let is_new = !c.calls.contains_str(key)
+    if is_new { c.calls.insert(key.clone(), Call { app: pass.app, id: pass.call.clone(), began: now.millis(), members: [], count: 0 }) }
+    if c.calls.index_of_str_opt(key) is .Some(at) { c.calls.with_value_mut(at) { mut call => call.members.push(number) } }
+    c.places.insert(number, c.members.len())
+    c.members.push(Member {
+        number, call: key.clone(), device: device.clone(), pass: pass.clone(), can, token: token.clone(), socket: .Some(socket), lost_at: .None, joined: now.millis(), since: now.mono, tracks: [], seats: []
+    })
+    c.links.push_linear(move link)
+    c.tokens.insert(token.clone(), number)
+    if c.sockets.get_cloned(socket) is .Some(s) { c.sockets.insert(socket, Socket { member: .Some(number), ..s }) }
+    c.settle(c.members.len() - 1)
+    c.counts.joins += 1
+
+    let people = c.others(key, number)
+    c.say(.Some(socket), artery.protocol.joined(device, token, can, people))
+    let seen = c.members[c.members.len() - 1].seen()
+    c.tell(key, number, artery.protocol.person_joined(seen))
+    if is_new { c.note(key, "call.began", .None, .None, now) }
+    if devices == 0 { c.note(key, "person.joined", .Some(pass.person.clone()), .None, now) }
+}
+
+/// The members that are one person's devices.
+fn Core.devices_of(c: Core, call: str, person: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if c.calls.get_view_str(call) is .Some(here) {
+        for n in here.members { if c.places.get_cloned(n) is .Some(at) { if c.members[at].pass.person == person { found.push(n) } } }
+    }
+    found
+}
+
+/// Gives somebody whose connection dropped their place back.
+fn Core.resume(mut c: Core, socket: u64, token: str) {
+    let found = c.tokens.get_cloned_str(token)
+    let place = if found is .Some(n) { c.places.get_cloned(n) } else { Option<u64>.None }
+    let (.Some(number), .Some(at)) = (found, place) else { return c.refuse(socket, "gone", "Their place in the call is gone: join again", artery.protocol.CLOSE_REFUSED) }
+    // The old connection may not know yet that it's dead.
+    if c.members[at].socket is .Some(old) {
+        c.sockets.remove(old)
+        c.todo.push(.Close { socket: old, code: artery.protocol.CLOSE_REPLACED })
+    }
+    c.members[at].socket = .Some(socket)
+    c.members[at].lost_at = .None
+    if c.sockets.get_cloned(socket) is .Some(s) { c.sockets.insert(socket, Socket { member: .Some(number), ..s }) }
+    let people = c.others(c.members[at].call, number)
+    let text = artery.protocol.joined(c.members[at].device, token, c.members[at].can, people)
+    c.say(.Some(socket), text)
+}
+
+/// Keeps what's known of a link's names and answers in step, after anything was done with it.
+fn Core.settle(mut c: Core, at: u64) {
+    if !c.links[at].renamed { return }
+    let number = c.members[at].number
+    c.links[at].renamed = false
+    c.router.register(c.links[at].ufrag, number)
+}
+
+/// Passes on what a link had to say.
+fn Core.obey(mut c: Core, number: u64, move heard: Vec<artery.media.Heard>, now: Now) needs { blood_crypto.Native } {
+    for h in move heard {
+        match move h {
+            .Media { transceiver, layer, packet } => c.forward(number, transceiver, layer, move packet, now)
+            .PictureWanted { ssrc } => c.want_picture(number, ssrc, now)
+            .State(_) => ()
+            .Astray => if c.places.get_cloned(number) is .Some(at) { c.say(c.members[at].socket, artery.protocol.RESTART.clone()) }
+        }
+    }
+}
+
+/// Gives a packet of somebody's track to everyone who receives it.
+fn Core.forward(mut c: Core, number: u64, transceiver: u64, layer: u64, move packet: rtp.Packet, now: Now) needs { blood_crypto.Native } {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    let .Some(t) = c.members[at].tracks.find_index({ t => t.transceiver == transceiver }) else { return }
+    if layer >= c.members[at].tracks[t].layers.len() { return }
+    c.members[at].tracks[t].layers[layer].seen = .Some(now.mono)
+    if c.members[at].tracks[t].muted { return }
+    let is_sound = c.members[at].tracks[t].kind.is_sound()
+    let rate: u32 = if is_sound { 48000 } else { 90000 }
+    let is_whole = !is_sound && starts_picture(packet.payload)
+    // Each size counts its packets by itself.
+    let source = c.members[at].tracks[t].number * 16 + layer
+    for i in 0..c.members[at].tracks[t].targets.len() {
+        let target = c.members[at].tracks[t].targets[i]
+        let .Some(to) = c.places.get_cloned(target.member) else { continue }
+        if target.seat >= c.members[to].seats.len() { continue }
+        let .Some(lane) = c.members[to].seats[target.seat].lane else { continue }
+        // What can't be sent yet uses up no numbers, or it would look lost.
+        if !c.links[to].is_ready() { c.members[to].seats[target.seat].pause(); continue }
+        if !is_sound {
+            let goal = c.members[at].tracks[t].goal(c.members[to].seats[target.seat].size, now.mono)
+            if goal is .None { c.members[to].seats[target.seat].pause(); continue }
+            if is_whole && goal == .Some(layer) { c.members[to].seats[target.seat].layer = .Some(layer) }
+            if c.members[to].seats[target.seat].layer != .Some(layer) { continue }
+        }
+        let .Some((sequence, timestamp)) = c.members[to].seats[target.seat].numbers.next(source, packet.header.sequence_number, packet.header.timestamp, rate, now.mono) else { continue }
+        // Nothing of the sender's header goes on but what a player needs.
+        let header = rtp.Header { marker: packet.header.marker, payload_type: lane.payload_type, sequence_number: sequence, timestamp, ssrc: lane.ssrc }
+        // Browsers send packets of nothing to measure a network. They go on as small as they can be, since a number that's
+        // left out would look like a loss.
+        let copy = rtp.Packet { header, payload: packet.payload.clone(), padding: if packet.payload.is_empty() { 1 } else { 0 } }
+        if !is_sound { c.members[to].seats[target.seat].pictures.number(source, mut copy.payload) }
+        let heard: Vec<artery.media.Heard> = []
+        c.links[to].send(target.member, move copy, now.mono, mut c.out, mut heard)
+    }
+}
+
+/// Asks for a whole picture of one size, unless that was done just now: many can want it at once.
+fn Core.ask_picture(mut c: Core, at: u64, t: u64, layer: u64, now: Now) needs { blood_crypto.Native } {
+    if layer >= c.members[at].tracks[t].layers.len() { return }
+    if c.members[at].tracks[t].layers[layer].asked is .Some(asked) { if now.mono < asked + ASK_NS { return } }
+    c.members[at].tracks[t].layers[layer].asked = .Some(now.mono)
+    let heard: Vec<artery.media.Heard> = []
+    c.links[at].want_picture(c.members[at].tracks[t].transceiver, layer, now.mono, mut c.out, mut heard)
+}
+
+/// Asks for a whole picture wherever somebody waits for one to begin with or to change size at.
+fn Core.ask_pictures(mut c: Core, now: Now) needs { blood_crypto.Native } {
+    for at in 0..c.members.len() {
+        for t in 0..c.members[at].tracks.len() {
+            if c.members[at].tracks[t].kind.is_sound() || c.members[at].tracks[t].muted { continue }
+            for target in c.members[at].tracks[t].targets.clone() {
+                let .Some(to) = c.places.get_cloned(target.member) else { continue }
+                if target.seat >= c.members[to].seats.len() || !c.links[to].is_ready() { continue }
+                let goal = c.members[at].tracks[t].goal(c.members[to].seats[target.seat].size, now.mono)
+                if goal is .Some(layer) { if c.members[to].seats[target.seat].layer != goal { c.ask_picture(at, t, layer, now) } }
+            }
+        }
+    }
+}
+
+/// The place of whoever sends a track, and of the track among theirs.
+fn Core.sender_of(c: Core, track: u64) -> Option<(u64, u64)> {
+    for at in 0..c.members.len() { if c.members[at].tracks.find_index({ t => t.number == track }) is .Some(t) { return .Some((at, t)) } }
+    .None
+}
+
+/// Asks whoever sends a stream for a whole picture, on behalf of somebody who can't go on without.
+fn Core.want_picture(mut c: Core, number: u64, ssrc: u32, now: Now) needs { blood_crypto.Native } {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    let .Some(s) = c.members[at].seats.find_index({ s => if s.lane is .Some(lane) { lane.ssrc == ssrc } else { false } }) else { return }
+    let .Some(track) = c.members[at].seats[s].track else { return }
+    let .Some((from, t)) = c.sender_of(track) else { return }
+    let layer = c.members[at].seats[s].layer ?? c.members[from].tracks[t].goal(c.members[at].seats[s].size, now.mono) ?? return
+    c.ask_picture(from, t, layer, now)
+}
+
+/// Changes the size of a picture that somebody receives.
+fn Core.resize(mut c: Core, number: u64, id: str, size: artery.protocol.Size, now: Now) needs { blood_crypto.Native } {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    // One that ended meanwhile is nobody's mistake.
+    let .Some(track) = c.track_named(c.members[at].call, number, id, false) else { return }
+    for seat in mut c.members[at].seats { if seat.track == .Some(track) { seat.size = size } }
+    c.ask_pictures(now)
+}
+
+/// Works out again who gets each track of a call.
+fn Core.connect(mut c: Core, call: str) {
+    let numbers = if c.calls.get_view_str(call) is .Some(found) { found.members.clone() } else { return }
+    let wanted: Map<u64, Vec<Target>> = Map.new()
+    for n in numbers {
+        let .Some(at) = c.places.get_cloned(n) else { continue }
+        if !c.members[at].can.hear { continue }
+        for i in 0..c.members[at].seats.len() {
+            let .Some(track) = c.members[at].seats[i].track else { continue }
+            let list = wanted.remove(track) ?? []
+            list.push(Target { member: n, seat: i })
+            wanted.insert(track, list)
+        }
+    }
+    for n in numbers {
+        let .Some(at) = c.places.get_cloned(n) else { continue }
+        for t in 0..c.members[at].tracks.len() {
+            let number = c.members[at].tracks[t].number
+            c.members[at].tracks[t].targets = wanted.remove(number) ?? []
+        }
+    }
+}
+
+/// The track with an id, if somebody else in the call sends it and it's the sort of media that's asked for.
+fn Core.track_named(c: Core, call: str, except: u64, id: str, is_sound: bool) -> Option<u64> {
+    let found = c.calls.get_view_str(call) ?? return .None
+    for n in found.members {
+        if n == except { continue }
+        let .Some(at) = c.places.get_cloned(n) else { continue }
+        for t in c.members[at].tracks { if t.id == id && t.kind.is_sound() == is_sound { return .Some(t.number) } }
+    }
+    .None
+}
+
+/// Takes a browser's offer, which says everything it sends and wants from now on, and answers it.
+fn Core.offer(mut c: Core, socket: u64, number: u64, id: u64, sdp: str, sends: Vec<artery.protocol.Sends>, wants: Vec<artery.protocol.Wants>, now: Now) needs { blood_crypto.Native } {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    let call = c.members[at].call.clone()
+    let bad = "The offer can't be used"
+    if artery.media.sections_in(sdp) > artery.protocol.MAX_SENDS + artery.protocol.MAX_WANTS { return c.expel(number, "bad-offer", "The offer has too many sections", artery.protocol.CLOSE_REFUSED, now) }
+    if (try c.links[at].take_offer(sdp, now.mono)).is_err() { return c.expel(number, "bad-offer", bad, artery.protocol.CLOSE_REFUSED, now) }
+
+    // What it wants. A track that has ended meanwhile leaves its section silent, and the browser hears of it anyway.
+    let before = [s.track for s in c.members[at].seats]
+    for seat in mut c.members[at].seats { seat.track = .None }
+    for w in wants {
+        let .Some(transceiver) = c.links[at].section(w.mid) else { return c.expel(number, "bad-offer", bad, artery.protocol.CLOSE_REFUSED, now) }
+        if (try c.links[at].prepare(transceiver)).is_err() { return c.expel(number, "bad-offer", bad, artery.protocol.CLOSE_REFUSED, now) }
+        let is_sound = c.links[at].is_sound(transceiver)
+        let track = c.track_named(call, number, w.track, is_sound)
+        if c.members[at].seats.find_index({ s => s.transceiver == transceiver }) is .Some(s) {
+            c.members[at].seats[s].track = track
+            c.members[at].seats[s].size = w.size
+            if track != before[s] { c.members[at].seats[s].pause() }
+        } else { c.members[at].seats.push(Seat { transceiver, lane: .None, track, numbers: Rewriter {}, size: w.size }) }
+    }
+
+    // What it sends: only what it may.
+    let refused: Vec<artery.protocol.Kind> = []
+    let kept: Vec<artery.protocol.Kind> = []
+    let began: Vec<u64> = []
+    for s in sends {
+        if !s.kind.is_allowed(c.members[at].can) { refused.push(s.kind); continue }
+        let .Some(transceiver) = c.links[at].section(s.mid) else { return c.expel(number, "bad-offer", bad, artery.protocol.CLOSE_REFUSED, now) }
+        if c.links[at].is_sound(transceiver) != s.kind.is_sound() { return c.expel(number, "bad-offer", bad, artery.protocol.CLOSE_REFUSED, now) }
+        kept.push(s.kind)
+        if c.members[at].tracks.find_index({ t => t.kind == s.kind }) is .Some(t) {
+            c.members[at].tracks[t].transceiver = transceiver
+            // It may have been muted or not while nobody was connected to say so.
+            let known = c.members[at].tracks[t].id.clone()
+            c.mute(number, known, s.muted)
+        } else {
+            let .Some(name) = random_name(9) else { return c.expel(number, "failed", bad, artery.protocol.CLOSE_LATER, now) }
+            c.last += 1
+            began.push(c.last)
+            c.members[at].tracks.push(Track { number: c.last, id: name, kind: s.kind, muted: s.muted, transceiver, targets: [] })
+        }
+    }
+    let ended: Vec<u64> = []
+    for t in c.members[at].tracks { if !kept.contains(t.kind) { ended.push(t.number) } }
+    for t in ended { c.end_track(number, t, now) }
+
+    let heard: Vec<artery.media.Heard> = []
+    let answered = try c.links[at].answer(now.mono, mut c.out, mut heard)
+    let .Ok(text) = answered else { return c.expel(number, "bad-offer", bad, artery.protocol.CLOSE_REFUSED, now) }
+    c.settle(at)
+    for t in 0..c.members[at].tracks.len() {
+        let names = c.links[at].layers(c.members[at].tracks[t].transceiver)
+        if names.len() > 2 || (names.len() == 2 && !(names.contains(SMALL) && names.contains(LARGE))) { return c.expel(number, "bad-offer", bad, artery.protocol.CLOSE_REFUSED, now) }
+        let same = c.members[at].tracks[t].layers.len() == names.len()
+        if !same { c.members[at].tracks[t].layers = names.map({ n => Layer { name: n.clone() } }) }
+    }
+    for i in 0..c.members[at].seats.len() {
+        let transceiver = c.members[at].seats[i].transceiver
+        c.members[at].seats[i].lane = c.links[at].lane(transceiver)
+    }
+    c.connect(call)
+    let mine: Vec<(artery.protocol.Kind, str)> = []
+    for t in c.members[at].tracks { mine.push((t.kind, t.id.clone())) }
+    c.say(.Some(socket), artery.protocol.answer(id, text, refused, mine))
+    for n in began {
+        let .Some(t) = c.members[at].tracks.find_index({ t => t.number == n }) else { continue }
+        let (seen, kind) = (seen_track(c.members[at].tracks[t]), c.members[at].tracks[t].kind.name())
+        let (device, person) = (c.members[at].device.clone(), c.members[at].pass.person.clone())
+        c.tell(call, number, artery.protocol.track_began(device, seen))
+        c.note(call, "track.began", .Some(person), .Some(kind), now)
+    }
+    c.obey(number, move heard, now)
+}
+
+fn Core.end_track(mut c: Core, number: u64, track: u64, now: Now) {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    let .Some(t) = c.members[at].tracks.find_index({ t => t.number == track }) else { return }
+    let .Some(gone) = c.members[at].tracks.try_remove(t) else { return }
+    let (call, device, person) = (c.members[at].call.clone(), c.members[at].device.clone(), c.members[at].pass.person.clone())
+    for m in mut c.members { for s in mut m.seats { if s.track == .Some(track) { s.track = .None; s.pause() } } }
+    c.tell(call, number, artery.protocol.track_ended(device, gone.id))
+    c.note(call, "track.ended", .Some(person), .Some(gone.kind.name()), now)
+}
+
+fn Core.mute(mut c: Core, number: u64, track: str, muted: bool) {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    // One that ended meanwhile is nobody's mistake.
+    let .Some(t) = c.members[at].tracks.find_index({ t => t.id == track }) else { return }
+    if c.members[at].tracks[t].muted == muted { return }
+    c.members[at].tracks[t].muted = muted
+    // Whatever comes after a silence follows on without a gap.
+    if muted {
+        for target in c.members[at].tracks[t].targets.clone() {
+            if c.places.get_cloned(target.member) is .Some(to) { if target.seat < c.members[to].seats.len() { c.members[to].seats[target.seat].pause() } }
+        }
+    }
+    let (call, device) = (c.members[at].call.clone(), c.members[at].device.clone())
+    c.tell(call, number, artery.protocol.track_muted(device, track, muted))
+}
+
+/// Takes somebody out of their call, and ends it if they were the last.
+fn Core.remove(mut c: Core, number: u64, now: Now) needs { blood_crypto.Native } {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    let tracks = [t.number for t in c.members[at].tracks]
+    for t in tracks { c.end_track(number, t, now) }
+    let last = c.members.len() - 1
+    c.places.remove(number)
+    if at != last { c.places.insert(c.members[last].number, at) }
+    let .Ok(m) = (try c.members.swap_remove(at)) else { return }
+    if (try c.links.swap_remove(at)) is .Ok(link) {
+        c.router.unregister(link.ufrag, number)
+        if link.former is .Some(old) { c.router.forget(old) }
+        (move link).close(now.mono, mut c.out)
+    }
+    c.tokens.remove(m.token)
+    if m.socket is .Some(s) { if c.sockets.get_cloned(s) is .Some(was) { c.sockets.insert(s, Socket { member: .None, ..was }) } }
+
+    let is_empty = false
+    if c.calls.index_of_str_opt(m.call) is .Some(i) {
+        c.calls.with_value_mut(i) { mut call => call.members.retain({ n => n != number }); is_empty = call.members.is_empty() }
+    }
+    c.connect(m.call)
+    c.tell(m.call, number, artery.protocol.person_left(m.device))
+    if c.devices_of(m.call, m.pass.person).is_empty() { c.note(m.call, "person.left", .Some(m.pass.person.clone()), .None, now) }
+    if is_empty { c.note(m.call, "call.ended", .None, .None, now); let _ = c.calls.remove(m.call) }
+}
+
+/// Puts somebody out, telling them why.
+fn Core.expel(mut c: Core, number: u64, code: str, words: str, close: u16, now: Now) needs { blood_crypto.Native } {
+    let .Some(at) = c.places.get_cloned(number) else { return }
+    let socket = c.members[at].socket
+    c.remove(number, now)
+    if socket is .Some(s) {
+        c.sockets.remove(s)
+        c.todo.push(.Say { socket: s, text: artery.protocol.refusal(code, words) })
+        c.todo.push(.Close { socket: s, code: close })
+    }
+}
+
+/// Takes a datagram from the media port, which can be anything, from anyone. Gives the number of the connection it's for, if any.
+pub fn Core.packet(mut c: Core, from: std.sys.SocketAddr, bytes: [u8], now: Now) -> Option<u64> needs { blood_crypto.Native } {
+    c.counts.packets_in += 1
+    c.counts.bytes_in += bytes.len()
+    let numbers = c.router.receivers(from, bytes)
+    if numbers.is_empty() { c.counts.strangers += 1 }
+    for number in numbers {
+        let .Some(at) = c.places.get_cloned(number) else { continue }
+        let heard: Vec<artery.media.Heard> = []
+        let first = c.out.len()
+        c.links[at].receive(from, bytes.to_vec(), now.mono, mut c.out, mut heard)
+        c.settle(at)
+        // Where we send to is where we listen for them, so a stranger can't take an address over.
+        for i in first..c.out.len() { let to = c.out[i].to; c.router.learn(to, number) }
+        c.obey(number, move heard, now)
+    }
+    if numbers.is_empty() { .None } else { .Some(numbers[0]) }
+}
+
+/// When something is due next.
+pub fn Core.due(c: Core) -> u64 {
+    let due = c.swept + SWEEP_NS
+    for l in c.links.view_linear() { due = std.num.min(due, l.due) }
+    due
+}
+
+/// Does what's due.
+pub fn Core.tick(mut c: Core, now: Now) needs { blood_crypto.Native } {
+    for at in 0..c.members.len() {
+        if c.links[at].due > now.mono { continue }
+        let number = c.members[at].number
+        let heard: Vec<artery.media.Heard> = []
+        let first = c.out.len()
+        c.links[at].tick(now.mono, mut c.out, mut heard)
+        c.settle(at)
+        for i in first..c.out.len() { let to = c.out[i].to; c.router.learn(to, number) }
+        c.obey(number, move heard, now)
+    }
+    if now.mono >= c.swept + SWEEP_NS { c.swept = now.mono; c.sweep(now) }
+}
+
+/// Looks for whoever didn't come back, whose time is over, and who never showed a pass.
+fn Core.sweep(mut c: Core, now: Now) needs { blood_crypto.Native } {
+    let lost: Vec<u64> = []
+    let over: Vec<u64> = []
+    for m in c.members {
+        if m.lost_at is .Some(at) { if now.mono >= at + GRACE_NS { lost.push(m.number); continue } }
+        if m.pass.until is .Some(end) { if end <= now.seconds() { over.push(m.number) } }
+    }
+    for n in lost { c.remove(n, now) }
+    for n in over { c.expel(n, "over", "Their time in the call is over", artery.protocol.CLOSE_REMOVED, now) }
+    for s in c.sockets.keys_view().to_vec() {
+        let .Some(it) = c.sockets.get_cloned(s) else { continue }
+        if it.member is .None && now.mono >= it.opened + PASS_WITHIN_NS { c.refuse(s, "no-pass", "No pass came", artery.protocol.CLOSE_REFUSED) }
+    }
+    c.rulings.retain({ _, r => r.until > now.seconds() })
+    c.ask_pictures(now)
+}
+
+/// How many calls, people and tracks there are.
+pub fn Core.sizes(c: Core) -> (u64, u64, u64) {
+    let tracks: u64 = 0
+    for m in c.members { tracks += m.tracks.len() }
+    (c.calls.len(), c.members.len(), tracks)
+}

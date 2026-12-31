@@ -1,0 +1,8 @@
+**/node_modules
+**/.blood
+client/dist
+server/build
+test
+site
+brand
+.git

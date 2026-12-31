@@ -1,0 +1,812 @@
+/**
+ * Artery in the browser: joins a call, sends your voice, camera and screen, and plays everyone else's.
+ * What it says to the server is in docs/PROTOCOL.md.
+ */
+
+export type Right = "hear" | "voice" | "camera" | "screen";
+export type Kind = "voice" | "camera" | "screen" | "screen-sound";
+/** How large a picture to receive: "none" stops it, and costs nothing. */
+export type Size = "small" | "large" | "none";
+export type State = "connecting" | "connected" | "reconnecting" | "ended";
+
+export interface JoinOptions {
+  /** Gets a new pass from your server, for coming back after a long time away. It throws if they may not come back. */
+  renew?: () => Promise<string>;
+  /** Only "transport" is built so far, and it has to be asked for: Artery can then hear and see the call. */
+  encryption?: "end-to-end" | "transport";
+  /** Where Artery is, when this file comes from somewhere else. */
+  server?: string;
+}
+
+/** Something that went wrong, with a `code` that never changes. */
+export class ArteryError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "ArteryError";
+  }
+}
+
+/** One thing that somebody else sends. */
+export interface Track {
+  readonly id: string;
+  readonly kind: Kind;
+  readonly person: Person;
+  readonly muted: boolean;
+  /** Plays it. Sound plays by itself; put a picture's in your page. */
+  readonly element: HTMLMediaElement;
+}
+
+/** Somebody else in the call, on as many devices as they like. */
+export interface Person {
+  readonly id: string;
+  readonly name: string | undefined;
+  readonly data: unknown;
+  readonly tracks: readonly Track[];
+  readonly speaking: boolean;
+}
+
+export interface CallEvents {
+  join: { person: Person };
+  leave: { person: Person };
+  track: { person: Person; track: Track; element: HTMLMediaElement };
+  untrack: { person: Person; track: Track; element: HTMLMediaElement };
+  mute: { person: Person; track: Track; muted: boolean };
+  can: { can: readonly Right[] };
+  speaking: { person: Person; speaking: boolean };
+  state: { state: State };
+  /** The browser won't play sound until somebody presses something. Call `call.play()` when they do. */
+  silent: Record<string, never>;
+  end: { code: string; message: string };
+}
+
+interface SeenTrack { id: string; kind: Kind; muted: boolean }
+interface Seen { device: string; id: string; name?: string; data?: unknown; tracks: SeenTrack[] }
+type FromServer =
+  | { type: "joined"; device: string; resume: string; can: Right[]; people: Seen[] }
+  | { type: "answer"; id: number; sdp: string; tracks: Partial<Record<Kind, string>>; refused: Kind[] }
+  | { type: "join"; person: Seen }
+  | { type: "leave"; device: string }
+  | { type: "track"; device: string; track: SeenTrack }
+  | { type: "untrack"; device: string; track: string }
+  | { type: "mute"; device: string; track: string; muted: boolean }
+  | { type: "can"; can: Right[] }
+  | { type: "restart" }
+  | { type: "error"; code: string; error: string }
+  | { type: "pong" };
+
+/** How often the connection is tried, and how long it may be silent before it's taken for dead, in milliseconds. */
+const PING_EVERY = 3000;
+const SILENT_FOR = 7000;
+const CONNECT_WITHIN = 8000;
+/** How long media may take to connect before another path is looked for. */
+const MEDIA_WITHIN = 6000;
+const RETRY_AFTER = [0, 300, 700, 1500, 3000];
+/** How long to go on trying when nothing answers. */
+const GIVE_UP_AFTER = 120_000;
+/** How loud a voice has to be to count, from 0 to 1, and how long a pause still counts as speaking. */
+const LOUD = 0.015;
+const HUSH = 500;
+
+/** Refusals that another try with the same pass can't change, but a new pass might. */
+/** Refusals that may be over in a moment, so that somebody who was in the call keeps trying. */
+const PASSING = new Set(["unreachable", "failed", "too-fast", "busy", "too-many-connections"]);
+const STALE = new Set(["gone", "pass-expired", "removed"]);
+
+/** Up to this many of the screen's own pixels across, the small size of a picture is enough. */
+const SMALL_ENOUGH = 480;
+
+/** The two sizes that a picture is sent in. Artery gives each viewer the one they need. */
+const SIZES: Partial<Record<Kind, RTCRtpEncodingParameters[]>> = {
+  camera: [
+    { rid: "s", scaleResolutionDownBy: 4, maxBitrate: 150_000 },
+    { rid: "l", scaleResolutionDownBy: 1, maxBitrate: 1_500_000 },
+  ],
+  screen: [
+    { rid: "s", scaleResolutionDownBy: 2, maxBitrate: 300_000, maxFramerate: 5 },
+    { rid: "l", scaleResolutionDownBy: 1, maxBitrate: 2_500_000 },
+  ],
+};
+
+/** The size that an element needs. One that isn't in the page may be drawn from there, so it gets the small one. */
+function sizeFor(element: HTMLMediaElement): Size {
+  if (!element.isConnected) return "small";
+  const width = element.getBoundingClientRect().width * devicePixelRatio;
+  return width === 0 ? "none" : width <= SMALL_ENOUGH ? "small" : "large";
+}
+
+const isSound = (kind: Kind): boolean => kind === "voice" || kind === "screen-sound";
+const rightFor = (kind: Kind): Right => (kind === "screen-sound" ? "screen" : kind);
+const wait = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+class RemoteTrack implements Track {
+  readonly element: HTMLMediaElement;
+  muted: boolean;
+  seat: Seat | undefined;
+  isAnnounced = false;
+  /** What the page asked for, and what the server was told. */
+  chosen: Size | undefined;
+  told: Size | undefined;
+  constructor(readonly id: string, readonly kind: Kind, readonly person: RemotePerson, readonly device: string, muted: boolean) {
+    this.muted = muted;
+    this.element = document.createElement(isSound(kind) ? "audio" : "video");
+    this.element.autoplay = true;
+    if (this.element instanceof HTMLVideoElement) {
+      this.element.playsInline = true;
+      this.element.muted = true;
+    }
+  }
+}
+
+class RemotePerson implements Person {
+  name: string | undefined;
+  data: unknown;
+  speaking = false;
+  heardAt = 0;
+  readonly devices = new Set<string>();
+  readonly all: RemoteTrack[] = [];
+  constructor(readonly id: string) {}
+  get tracks(): readonly Track[] {
+    return this.all.filter((track) => track.isAnnounced);
+  }
+}
+
+/** The size to ask for of a track. */
+const sizeOf = (track: RemoteTrack): Size => (isSound(track.kind) ? "large" : (track.chosen ?? sizeFor(track.element)));
+
+/** A section of the connection that receives. It's used again when what it carried ends. */
+interface Seat { transceiver: RTCRtpTransceiver; track: RemoteTrack | undefined }
+
+/** Your own voice, camera or screen. */
+export class Source {
+  #track: MediaStreamTrack | undefined;
+  #isOurs = false;
+  #muted = false;
+  constructor(readonly kind: Kind, private readonly call: Call) {}
+
+  /** What's being sent, or nothing. */
+  get track(): MediaStreamTrack | undefined {
+    return this.#track;
+  }
+  get muted(): boolean {
+    return this.#muted;
+  }
+
+  /**
+   * Starts sending. Asks the browser for the microphone, the camera or the screen, unless you give a `track` of your own.
+   * Anything else in `options` is passed to the browser, such as `deviceId`.
+   */
+  async on(options: MediaTrackConstraints & { track?: MediaStreamTrack; muted?: boolean } = {}): Promise<void> {
+    if (!this.call.can.includes(rightFor(this.kind))) throw new ArteryError("not-allowed", `The pass doesn't let you send your ${this.kind}`);
+    const { track, muted, ...constraints } = options;
+    const [found, sound] = track ? [track, undefined] : await this.#ask(constraints);
+    if (!found) throw new ArteryError("nothing-found", `The browser gave nothing to send as ${this.kind}`);
+    this.#drop();
+    this.#track = found;
+    this.#isOurs = !track;
+    this.#muted = muted ?? false;
+    found.enabled = !this.#muted;
+    // The browser's own button to stop sharing, or a microphone that was unplugged.
+    found.addEventListener("ended", () => {
+      if (this.#track === found) void this.off();
+    });
+    if (sound) await this.call._screenSound.on({ track: sound });
+    await this.call._changed();
+    if (this.#track === found && this.call._refused.has(this.kind)) {
+      this.#drop();
+      throw new ArteryError("not-allowed", `The pass doesn't let you send your ${this.kind}`);
+    }
+  }
+
+  async #ask(constraints: MediaTrackConstraints): Promise<[MediaStreamTrack | undefined, MediaStreamTrack | undefined]> {
+    if (this.kind === "voice") return [(await navigator.mediaDevices.getUserMedia({ audio: constraints })).getAudioTracks()[0], undefined];
+    if (this.kind === "camera") {
+      const video = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...constraints };
+      return [(await navigator.mediaDevices.getUserMedia({ video })).getVideoTracks()[0], undefined];
+    }
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: constraints, audio: true });
+    return [stream.getVideoTracks()[0], stream.getAudioTracks()[0]];
+  }
+
+  /** Stops sending, and lets go of the device. */
+  async off(): Promise<void> {
+    if (!this.#track) return;
+    this.#drop();
+    if (this.kind === "screen") await this.call._screenSound.off();
+    await this.call._changed();
+  }
+
+  /** Silences it, or brings it back, at once and without asking the browser again. */
+  mute(muted = true): void {
+    if (this.#muted === muted) return;
+    this.#muted = muted;
+    if (this.#track) this.#track.enabled = !muted;
+    this.call._mute(this.kind, muted);
+  }
+
+  /** Lets go of the track without telling anyone. */
+  #drop(): void {
+    if (this.#isOurs) this.#track?.stop();
+    this.#track = undefined;
+  }
+
+  /** @internal */
+  _end(): void {
+    this.#drop();
+  }
+}
+
+/** A call you're in. */
+export class Call extends EventTarget {
+  readonly voice = new Source("voice", this);
+  readonly camera = new Source("camera", this);
+  readonly screen = new Source("screen", this);
+  /** @internal */
+  readonly _screenSound = new Source("screen-sound", this);
+  /** @internal The kinds that the server wouldn't take. */
+  readonly _refused = new Set<Kind>();
+
+  #state: State = "connecting";
+  #can: Right[] = [];
+  readonly #people = new Map<string, RemotePerson>();
+  #me = "";
+  #resume = "";
+  #socket: WebSocket | undefined;
+  #heardAt = 0;
+  #peer: RTCPeerConnection | undefined;
+  #seats: Seat[] = [];
+  readonly #senders = new Map<Kind, RTCRtpTransceiver>();
+  #sent: Partial<Record<Kind, string>> = {};
+  #offers = 0;
+  #answers = new Map<number, (answer: Extract<FromServer, { type: "answer" }> | undefined) => void>();
+  /** The exchange that's going on, and whether another is needed after it. */
+  #exchange: Promise<void> | undefined;
+  #isStale = false;
+  #restarts = false;
+  /** Since when the connection for media has been on its way, or nothing when it's there. */
+  #tryingSince: number | undefined;
+  #isReconnecting = false;
+  readonly #timers: ReturnType<typeof setInterval>[] = [];
+  readonly #address: string;
+  #ending: ArteryError | undefined;
+
+  /** @internal Use `join`. */
+  constructor(private pass: string, private readonly options: JoinOptions) {
+    super();
+    const base = new URL(options.server ?? new URL(import.meta.url).origin);
+    base.protocol = base.protocol === "http:" || base.protocol === "ws:" ? "ws:" : "wss:";
+    base.pathname = `${base.pathname.replace(/\/$/, "")}/v1/join`;
+    this.#address = base.href;
+  }
+
+  get state(): State {
+    return this.#state;
+  }
+  /** What your pass lets you do, which your server can change during the call. */
+  get can(): readonly Right[] {
+    return this.#can;
+  }
+  /** Everyone else who's here. */
+  get people(): readonly Person[] {
+    return [...this.#people.values()];
+  }
+
+  override addEventListener<K extends keyof CallEvents>(type: K, listener: (event: CustomEvent<CallEvents[K]>) => void, options?: boolean | AddEventListenerOptions): void;
+  override addEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions): void;
+  override addEventListener(type: string, listener: unknown, options?: boolean | AddEventListenerOptions): void {
+    super.addEventListener(type, listener as EventListener, options);
+  }
+
+  #emit<K extends keyof CallEvents>(type: K, detail: CallEvents[K]): void {
+    this.dispatchEvent(new CustomEvent(type, { detail }));
+  }
+
+  #become(state: State): void {
+    if (this.#state === state || this.#state === "ended") return;
+    this.#state = state;
+    this.#emit("state", { state });
+  }
+
+  /** Leaves, and lets go of the microphone, the camera and the screen. */
+  leave(): void {
+    this.#finish("left", "You left the call");
+  }
+
+  /**
+   * The size of somebody's pictures to receive. Without it, the size of each element in the page decides, and one that's
+   * hidden gets nothing.
+   */
+  quality(person: Person, size: Size | undefined): void {
+    for (const track of this.#people.get(person.id)?.all ?? []) {
+      track.chosen = size;
+      this.#resize(track);
+    }
+  }
+
+  /** Tells the server when a picture needs another size. */
+  #resize(track: RemoteTrack): void {
+    if (isSound(track.kind) || !track.seat || track.told === undefined) return;
+    const size = sizeOf(track);
+    if (track.told === size) return;
+    track.told = size;
+    this.#say({ type: "quality", track: track.id, size });
+  }
+
+  readonly #sizes = new ResizeObserver((entries) => {
+    for (const { target } of entries) for (const person of this.#people.values()) for (const track of person.all) if (track.element === target) this.#resize(track);
+  });
+
+  /** Plays everyone's sound, after a `silent` event, when somebody has pressed something. */
+  async play(): Promise<void> {
+    const sounds = [...this.#people.values()].flatMap((person) => person.all).filter((track) => isSound(track.kind) && track.element.srcObject);
+    await Promise.all(sounds.map((track) => track.element.play()));
+  }
+
+  /** @internal */
+  async _start(): Promise<void> {
+    await this.#connect({ type: "join", pass: this.pass });
+    this.#timers.push(setInterval(() => this.#watch(), 1000), setInterval(() => void this.#listen(), 200));
+    addEventListener("pagehide", this.#onPageHide);
+    addEventListener("online", this.#onOnline);
+    await this._changed();
+  }
+
+  /** @internal Fails with what ended the call, if it ended before anyone could listen for that. */
+  _check(): void {
+    if (this.#ending) throw this.#ending;
+  }
+
+  readonly #onPageHide = (): void => this.leave();
+  readonly #onOnline = (): void => this.#lost();
+
+  /** Opens the WebSocket, says the first thing, and waits until it's been let in. */
+  #connect(first: { type: "join"; pass: string } | { type: "resume"; token: string }): Promise<void> {
+    return new Promise((done, fail) => {
+      const socket = new WebSocket(this.#address);
+      this.#socket = socket;
+      let isIn = false;
+      const giveUp = (error: ArteryError): void => {
+        clearTimeout(limit);
+        if (this.#socket === socket) this.#socket = undefined;
+        socket.close();
+        fail(error);
+      };
+      const limit = setTimeout(() => giveUp(new ArteryError("unreachable", "Artery didn't answer")), CONNECT_WITHIN);
+      socket.onopen = () => socket.send(JSON.stringify(first));
+      socket.onmessage = ({ data }) => {
+        if (this.#socket !== socket) return;
+        this.#heardAt = performance.now();
+        const message = JSON.parse(data as string) as FromServer;
+        if (!isIn) {
+          if (message.type === "error") return giveUp(new ArteryError(message.code, message.error));
+          if (message.type !== "joined") return;
+          isIn = true;
+          clearTimeout(limit);
+          this.#welcome(message);
+          return done();
+        }
+        this.#hear(message);
+      };
+      socket.onclose = () => {
+        if (!isIn) return giveUp(new ArteryError("unreachable", "Artery can't be reached"));
+        if (this.#socket === socket) this.#lost();
+      };
+    });
+  }
+
+  #say(message: object): void {
+    if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.send(JSON.stringify(message));
+  }
+
+  /** Takes in who's here, at the start and after each time away. */
+  #welcome(message: Extract<FromServer, { type: "joined" }>): void {
+    this.#me = message.device;
+    this.#resume = message.resume;
+    this.#setRights(message.can);
+    const here = new Set(message.people.map((seen) => seen.device));
+    for (const person of [...this.#people.values()]) for (const device of [...person.devices]) if (!here.has(device)) this.#forget(device);
+    for (const seen of message.people) {
+      this.#meet(seen);
+      const now = new Set(seen.tracks.map((track) => track.id));
+      const person = this.#people.get(seen.id);
+      for (const track of [...(person?.all ?? [])]) if (track.device === seen.device && !now.has(track.id)) this.#end(track);
+      for (const track of seen.tracks) this.#add(seen.device, track);
+    }
+  }
+
+  #setRights(can: Right[]): void {
+    const isSame = this.#can.length === can.length && can.every((right) => this.#can.includes(right));
+    this.#can = can;
+    this._refused.clear();
+    if (isSame) return;
+    for (const source of [this.voice, this.camera, this.screen, this._screenSound]) if (source.track && !can.includes(rightFor(source.kind))) source._end();
+    this.#emit("can", { can });
+  }
+
+  #hear(message: FromServer): void {
+    switch (message.type) {
+      case "answer":
+        this.#answers.get(message.id)?.(message);
+        break;
+      case "join":
+        this.#meet(message.person);
+        for (const track of message.person.tracks) this.#add(message.person.device, track);
+        break;
+      case "leave":
+        this.#forget(message.device);
+        break;
+      case "track":
+        this.#add(message.device, message.track);
+        void this._changed();
+        break;
+      case "untrack": {
+        const track = this.#find(message.track);
+        if (track) this.#end(track);
+        break;
+      }
+      case "mute": {
+        const track = this.#find(message.track);
+        if (!track || track.muted === message.muted) break;
+        track.muted = message.muted;
+        if (track.isAnnounced) this.#emit("mute", { person: track.person, track, muted: track.muted });
+        break;
+      }
+      case "restart":
+        this.#restarts = true;
+        return void this._changed();
+      case "can":
+        this.#setRights(message.can);
+        void this._changed();
+        break;
+      case "error":
+        // Whatever comes after we were let in is the end.
+        this.#finish(message.code, message.error);
+        break;
+      default:
+        break;
+    }
+  }
+
+  #find(id: string): RemoteTrack | undefined {
+    for (const person of this.#people.values()) for (const track of person.all) if (track.id === id) return track;
+    return undefined;
+  }
+
+  #personOn(device: string): RemotePerson | undefined {
+    return [...this.#people.values()].find((person) => person.devices.has(device));
+  }
+
+  #meet(seen: Seen): void {
+    if (seen.device === this.#me) return;
+    const known = this.#people.get(seen.id);
+    const person = known ?? new RemotePerson(seen.id);
+    person.name = seen.name;
+    person.data = seen.data;
+    person.devices.add(seen.device);
+    if (known) return;
+    this.#people.set(seen.id, person);
+    this.#emit("join", { person });
+  }
+
+  #forget(device: string): void {
+    const person = this.#personOn(device);
+    if (!person) return;
+    for (const track of person.all.filter((it) => it.device === device)) this.#end(track);
+    person.devices.delete(device);
+    if (person.devices.size > 0) return;
+    this.#people.delete(person.id);
+    this.#emit("leave", { person });
+  }
+
+  #add(device: string, seen: SeenTrack): void {
+    const known = this.#find(seen.id);
+    if (known) {
+      if (known.muted !== seen.muted) this.#hear({ type: "mute", device, track: seen.id, muted: seen.muted });
+      return;
+    }
+    const person = this.#personOn(device);
+    if (person) person.all.push(new RemoteTrack(seen.id, seen.kind, person, device, seen.muted));
+  }
+
+  #end(track: RemoteTrack): void {
+    const { person } = track;
+    person.all.splice(person.all.indexOf(track), 1);
+    if (track.seat) track.seat.track = undefined;
+    track.seat = undefined;
+    this.#sizes.unobserve(track.element);
+    track.element.srcObject = null;
+    track.element.remove();
+    if (track.isAnnounced) this.#emit("untrack", { person, track, element: track.element });
+    if (track.kind === "voice" && person.speaking && !person.all.some((it) => it.kind === "voice")) this.#setSpeaking(person, false);
+  }
+
+  /** @internal */
+  _mute(kind: Kind, muted: boolean): void {
+    const track = this.#sent[kind];
+    if (track) this.#say({ type: "mute", track, muted });
+  }
+
+  /** @internal Brings the connection in line with what's sent and wanted. Many changes at once make one exchange. */
+  _changed(): Promise<void> {
+    this.#isStale = true;
+    this.#exchange ??= this.#exchangeAll().finally(() => {
+      this.#exchange = undefined;
+    });
+    return this.#exchange;
+  }
+
+  async #exchangeAll(): Promise<void> {
+    // Let whatever else is happening now be part of the same exchange.
+    await Promise.resolve();
+    while (this.#isStale && this.#state !== "ended") {
+      this.#isStale = false;
+      // Without a connection nothing can be exchanged. Coming back does it all again.
+      if (this.#socket?.readyState !== WebSocket.OPEN || this.#isReconnecting) return;
+      if (!(await this.#exchangeOnce())) return;
+    }
+  }
+
+  #openPeer(): RTCPeerConnection {
+    const peer = new RTCPeerConnection({ bundlePolicy: "max-bundle", rtcpMuxPolicy: "require" });
+    this.#peer = peer;
+    this.#seats = [];
+    this.#senders.clear();
+    this.#sent = {};
+    for (const person of this.#people.values()) for (const track of person.all) track.seat = undefined;
+    peer.onconnectionstatechange = () => {
+      if (this.#peer !== peer) return;
+      if (peer.connectionState === "connected") this.#become("connected");
+      if (peer.connectionState === "disconnected" || peer.connectionState === "failed") {
+        if (this.#state === "connected") this.#become("reconnecting");
+        this.#restarts = true;
+        void this._changed();
+      }
+    };
+    return peer;
+  }
+
+  /** What this browser sends now. */
+  #outgoing(): { kind: Kind; track: MediaStreamTrack; muted: boolean }[] {
+    const sources = [this.voice, this.camera, this.screen, this._screenSound];
+    return sources.flatMap(({ kind, track, muted }) => (track && !this._refused.has(kind) ? [{ kind, track, muted }] : []));
+  }
+
+  /** One offer and its answer. False when the connection went meanwhile. */
+  async #exchangeOnce(): Promise<boolean> {
+    const peer = this.#peer ?? this.#openPeer();
+    // What we send.
+    const outgoing = this.#outgoing();
+    for (const { kind, track } of outgoing) {
+      const sender = this.#senders.get(kind);
+      if (sender) {
+        if (sender.sender.track !== track) await sender.sender.replaceTrack(track);
+        sender.direction = "sendonly";
+      } else {
+        const sendEncodings = SIZES[kind];
+        // A screen is mostly text, which has to be sharp more than smooth.
+        if (kind === "screen" && !track.contentHint) track.contentHint = "detail";
+        this.#senders.set(kind, peer.addTransceiver(track, { direction: "sendonly", ...(sendEncodings && { sendEncodings }) }));
+      }
+    }
+    for (const [kind, sender] of this.#senders) {
+      if (outgoing.some((it) => it.kind === kind)) continue;
+      await sender.sender.replaceTrack(null);
+      sender.direction = "inactive";
+    }
+    // What we want. Your own sound from another of your devices would only be an echo.
+    if (this.#can.includes("hear")) {
+      for (const person of this.#people.values()) for (const track of person.all) if (!track.seat) this.#seat(peer, track);
+      // One seat is always there, so that the connection is made before anybody speaks.
+      if (this.#seats.length === 0 && outgoing.length === 0) this.#seats.push({ transceiver: peer.addTransceiver("audio", { direction: "recvonly" }), track: undefined });
+    }
+    if (this.#seats.length === 0 && this.#senders.size === 0) {
+      this.#become("connected");
+      return true;
+    }
+
+    if (this.#restarts) {
+      this.#restarts = false;
+      peer.restartIce();
+    }
+    await peer.setLocalDescription();
+    const id = ++this.#offers;
+    const sends = outgoing.map(({ kind, muted }) => ({ mid: this.#senders.get(kind)?.mid, track: kind, muted }));
+    const seated = this.#seats.map((seat) => ({ seat, track: seat.track }));
+    const wants = seated.map(({ seat, track }) => {
+      if (!track) return { mid: seat.transceiver.mid, track: "" };
+      track.told = sizeOf(track);
+      return { mid: seat.transceiver.mid, track: track.id, size: track.told };
+    });
+    const answer = await this.#ask(id, { type: "offer", id, sdp: peer.localDescription?.sdp, sends, wants });
+    if (!answer || this.#peer !== peer) return false;
+    await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    this.#sent = answer.tracks;
+    for (const kind of answer.refused) this._refused.add(kind);
+    // Muted while the offer was under way.
+    for (const { kind, muted } of this.#outgoing()) if (sends.find((it) => it.track === kind)?.muted !== muted) this._mute(kind, muted);
+    for (const { seat, track } of seated) if (track && seat.track === track) this.#present(track, seat);
+    if (peer.connectionState === "connected") this.#become("connected");
+    return true;
+  }
+
+  #ask(id: number, message: object): Promise<Extract<FromServer, { type: "answer" }> | undefined> {
+    return new Promise((done) => {
+      this.#answers.set(id, (answer) => {
+        this.#answers.delete(id);
+        done(answer);
+      });
+      this.#say(message);
+    });
+  }
+
+  #seat(peer: RTCPeerConnection, track: RemoteTrack): void {
+    if (isSound(track.kind) && track.person.id === this.#myId()) return;
+    const media = isSound(track.kind) ? "audio" : "video";
+    let seat = this.#seats.find((it) => !it.track && it.transceiver.receiver.track.kind === media);
+    if (!seat) {
+      seat = { transceiver: peer.addTransceiver(media, { direction: "recvonly" }), track: undefined };
+      this.#seats.push(seat);
+    }
+    seat.track = track;
+    track.seat = seat;
+  }
+
+  /** Who we are, as our pass says. It isn't checked here: the server did. */
+  #myId(): string | undefined {
+    try {
+      const claims = this.pass.split(".")[1]?.replace(/-/g, "+").replace(/_/g, "/") ?? "";
+      const bytes = Uint8Array.from(atob(claims), (c) => c.charCodeAt(0));
+      return (JSON.parse(new TextDecoder().decode(bytes)) as { sub?: string }).sub;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Gives a track its element, and tells the page once it's there. */
+  #present(track: RemoteTrack, seat: Seat): void {
+    const media = seat.transceiver.receiver.track;
+    const playing = track.element.srcObject instanceof MediaStream ? track.element.srcObject.getTracks()[0] : undefined;
+    if (playing !== media) {
+      track.element.srcObject = new MediaStream([media]);
+      track.element.play().catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "NotAllowedError") this.#emit("silent", {});
+      });
+    }
+    if (track.isAnnounced) return;
+    track.isAnnounced = true;
+    if (!isSound(track.kind)) this.#sizes.observe(track.element);
+    this.#emit("track", { person: track.person, track, element: track.element });
+  }
+
+  /** Looks every second whether the connection is still alive, since a dead network says nothing. */
+  #watch(): void {
+    if (this.#isReconnecting || this.#state === "ended") return;
+    const silent = performance.now() - this.#heardAt;
+    if (silent > SILENT_FOR) return this.#lost();
+    if (silent > PING_EVERY) this.#say({ type: "ping" });
+    // Browsers give up on a path after half a minute, and some never start. Neither is waited for.
+    const isThere = !this.#peer || this.#peer.connectionState === "connected";
+    this.#tryingSince = isThere ? undefined : (this.#tryingSince ?? performance.now());
+    if (this.#tryingSince !== undefined && performance.now() - this.#tryingSince > MEDIA_WITHIN) {
+      this.#tryingSince = undefined;
+      this.#restarts = true;
+      void this._changed();
+    }
+  }
+
+  /** Who's speaking, worked out here from what's played, as the server can't and mustn't know. */
+  async #listen(): Promise<void> {
+    for (const person of this.#people.values()) {
+      const voices = person.all.filter((track) => track.kind === "voice" && track.seat && !track.muted);
+      const levels = await Promise.all(voices.map((track) => this.#levelOf(track)));
+      const now = performance.now();
+      if (levels.some((level) => level > LOUD)) person.heardAt = now;
+      if (this.#people.get(person.id) === person) this.#setSpeaking(person, person.heardAt > 0 && now - person.heardAt < HUSH);
+    }
+  }
+
+  async #levelOf(track: RemoteTrack): Promise<number> {
+    let level = 0;
+    try {
+      const stats = await track.seat?.transceiver.receiver.getStats();
+      stats?.forEach((report: { type: string; audioLevel?: number }) => {
+        if (report.type === "inbound-rtp") level = Math.max(level, report.audioLevel ?? 0);
+      });
+    } catch {
+      // The connection closed while it was asked.
+    }
+    return level;
+  }
+
+  #setSpeaking(person: RemotePerson, speaking: boolean): void {
+    if (person.speaking === speaking) return;
+    person.speaking = speaking;
+    this.#emit("speaking", { person, speaking });
+  }
+
+  /** The WebSocket is gone, or as good as gone. */
+  #lost(): void {
+    if (this.#isReconnecting || this.#state === "ended" || !this.#resume) return;
+    this.#isReconnecting = true;
+    const old = this.#socket;
+    this.#socket = undefined;
+    old?.close();
+    for (const done of [...this.#answers.values()]) done(undefined);
+    this.#become("reconnecting");
+    void this.#comeBack();
+  }
+
+  async #comeBack(): Promise<void> {
+    const since = performance.now();
+    for (let tries = 0; this.#state !== "ended"; tries++) {
+      await wait(RETRY_AFTER[Math.min(tries, RETRY_AFTER.length - 1)] ?? 0);
+      try {
+        await this.#tryBack();
+        if (this.#isOver()) return;
+        this.#isReconnecting = false;
+        if (this.#peer?.connectionState !== "connected") this.#restarts = this.#peer !== undefined;
+        else this.#become("connected");
+        return void this._changed();
+      } catch (error) {
+        const known = error instanceof ArteryError ? error : new ArteryError("not-renewed", error instanceof Error ? error.message : "The pass couldn't be renewed");
+        const isWaiting = PASSING.has(known.code);
+        if (!isWaiting || performance.now() - since > GIVE_UP_AFTER) return this.#finish(known.code, known.message);
+      }
+    }
+  }
+
+  #isOver(): boolean {
+    return this.#state === "ended";
+  }
+
+  /** Takes the old place in the call back, or joins again when it's gone. */
+  async #tryBack(): Promise<void> {
+    if (this.#resume) {
+      try {
+        return await this.#connect({ type: "resume", token: this.#resume });
+      } catch (error) {
+        if (!(error instanceof ArteryError) || error.code !== "gone") throw error;
+        this.#resume = "";
+      }
+    }
+    // Everything starts over: the server knows nothing of the old connection.
+    this.#peer?.close();
+    this.#peer = undefined;
+    try {
+      await this.#connect({ type: "join", pass: this.pass });
+    } catch (error) {
+      if (!(error instanceof ArteryError) || !STALE.has(error.code) || !this.options.renew) throw error;
+      this.pass = await this.options.renew();
+      await this.#connect({ type: "join", pass: this.pass });
+    }
+  }
+
+  #finish(code: string, message: string): void {
+    if (this.#state === "ended") return;
+    this.#ending = new ArteryError(code, message);
+    this.#say({ type: "leave" });
+    for (const timer of this.#timers) clearInterval(timer);
+    removeEventListener("pagehide", this.#onPageHide);
+    removeEventListener("online", this.#onOnline);
+    const socket = this.#socket;
+    this.#socket = undefined;
+    socket?.close(1000);
+    this.#peer?.close();
+    for (const source of [this.voice, this.camera, this.screen, this._screenSound]) source._end();
+    for (const done of [...this.#answers.values()]) done(undefined);
+    for (const person of this.#people.values()) for (const track of [...person.all]) this.#end(track);
+    this.#people.clear();
+    this.#become("ended");
+    this.#emit("end", { code, message });
+  }
+}
+
+/** Joins the call that a pass is for. Your server signs the pass. */
+export async function join(pass: string, options: JoinOptions = {}): Promise<Call> {
+  if ((options.encryption ?? "end-to-end") !== "transport") {
+    throw new ArteryError("not-built", 'End-to-end encryption isn\'t built yet. `encryption: "transport"` joins without it, and then Artery can hear the call');
+  }
+  const call = new Call(pass, options);
+  await call._start();
+  call._check();
+  return call;
+}

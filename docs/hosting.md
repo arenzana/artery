@@ -1,13 +1,12 @@
 # Host it
 
-> A design, not yet built. Names and ports may still change.
-
 ## What has to be open
 
 | Port | For | Through a proxy? |
 |---|---|---|
 | 7880, TCP | the API, `artery.js` and the WebSocket | yes, with HTTPS |
 | 7882, UDP | sound and pictures | no, straight to Artery |
+| 7882, TCP | the same, for people whose network blocks UDP | no, straight to Artery |
 | 7881, TCP | `/metrics` | keep it private |
 
 Browsers give a page the microphone only over HTTPS, or on `localhost`. So a page on `http://192.168.1.10` can't make
@@ -15,8 +14,12 @@ calls, whatever Artery does.
 
 ## On the internet
 
-Open UDP 7882 in the firewall, and in your router if the machine is behind one. Set `MEDIA_ADDRESSES` to the public
-address: Artery sees only its own, which is no use to anyone outside.
+Open 7882 in the firewall, for UDP and TCP, and in your router if the machine is behind one. Set `MEDIA_ADDRESSES` to the public
+address: Artery sees only its own, which is no use to anyone outside. If the machine has IPv6 too, give both,
+as `203.0.113.7,2001:db8::7`. On a machine without IPv6, Artery won't start with an IPv6 address.
+
+Networks that block UDP often let only a few TCP ports out. If the machine has an address to spare where nothing else uses
+443, `MEDIA_TCP_PORT=443` gets through more of them. It can't share the port with your proxy.
 
 **Caddy**
 
@@ -26,6 +29,9 @@ calls.example.com {
 }
 ```
 
+Caddy says by itself who each request is from, in `X-Forwarded-For`. Artery needs that to limit how many connections one
+address can hold. The port has to be out of reach but through the proxy, or anyone could write that header themselves.
+
 **nginx**
 
 ```nginx
@@ -33,6 +39,7 @@ location / {
     proxy_pass http://127.0.0.1:7880;
     proxy_http_version 1.1;
     proxy_set_header Host       $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header Upgrade    $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 120s;
@@ -47,22 +54,26 @@ people come from outside.
 
 ## In Docker
 
-- Publish UDP as well as TCP: `-p 7882:7882/udp`. Forgetting `/udp` is the commonest mistake.
-- Use the same port inside and out, since Artery tells browsers which one to use.
+- Publish the media port twice: `-p 7882:7882/udp -p 7882:7882/tcp`. Forgetting `/udp` is the commonest mistake, and with
+  only TCP calls work, but worse.
+- Use the same port inside and out, since Artery tells browsers which one to use. If you can't, put the outer one in
+  `MEDIA_ADDRESSES`, as `203.0.113.7:9000`.
 - Artery can't find out the machine's address from inside a container, so `MEDIA_ADDRESSES` is needed.
+- Artery isn't root in there, and has to be able to read `apps.json`.
+- The repository's `compose.yaml` has all of this.
 
 ## How much bandwidth
 
 Everyone's stream goes to everyone else, so it grows with the square of the people. What the server **sends**,
-estimated from about 55 kbps a voice and 1.6 Mbps an HD camera:
+estimated from about 55 kbps a voice and 1.6 Mbps an HD camera, both at most:
 
 | People | Voices only | Every camera in HD |
 |---|---|---|
 | 3 | 0.3 Mbps | 10 Mbps |
 | 5 | 1 Mbps | 32 Mbps |
-| 10 | 5 Mbps | 145 Mbps |
+| 10 | 5 Mbps | 149 Mbps |
 
-Small pictures cost far less, so a grid of ten faces won't come near the last figure. What the server receives is much
+Small pictures take at most 150 kbps each, so a grid of ten faces comes to about 19 Mbps. What the server receives is much
 less: one stream from each person.
 
 A home connection often uploads at 10 to 40 Mbps. That's plenty for voices, and tight for five cameras in HD.
@@ -74,9 +85,11 @@ Work down the list. The first two are the usual ones.
 1. **People join, see each other's names, and hear nothing.** UDP isn't getting through. Check the firewall, the router,
    and `/udp` in Docker.
 2. **It works on your network and not outside it.** `MEDIA_ADDRESSES` is missing, or has the private address.
-3. **One person can't connect, and everyone else can.** Their network blocks UDP, as some offices and hotels do. There's
-   no way round that in the first version.
-4. **The browser never asks for the microphone.** The page isn't on HTTPS, or it was refused before: look in the site's
+3. **One person can't connect, and everyone else can.** Their network blocks UDP, as some offices and hotels do, and
+   7882 over TCP isn't open or doesn't get out either.
+4. **It works in every browser but Firefox, on your own computer.** Firefox sends no media to `127.0.0.1`. Set
+   `MEDIA_ADDRESSES` to the computer's address on your network.
+5. **The browser never asks for the microphone.** The page isn't on HTTPS, or it was refused before: look in the site's
    settings.
 5. **"The pass has expired"**, straight after signing. The clocks on your server and Artery differ.
 6. **Voices break up.** Compare the bandwidth above with what your connection uploads, and look at lost packets in
@@ -84,6 +97,9 @@ Work down the list. The first two are the usual ones.
 
 ## Keeping it well
 
-- **Updating:** a restart interrupts every call for a moment. Do it when `/metrics` says there are none.
+- **Updating:** a restart interrupts every call for a few seconds. Do it when `/metrics` says there are none. It also
+  forgets who was put out, whose passes work again until they expire.
 - **Backups:** `apps.json` is all there is.
+- **Room:** one core does all the calls. On the Mac we [tried it on](TRIAL.md), that was enough for 120 to 135 people talking in
+  calls of ten over loopback, and we expect about 60 over its network address. Linux may differ: measure yours. Whoever comes after that is refused as `busy`, and the rest don't notice.
 - **Watching:** ask `/up` every minute. It checks that the media port is open here, not that the world can reach it.

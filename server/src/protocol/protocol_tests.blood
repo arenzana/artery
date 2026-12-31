@@ -1,0 +1,55 @@
+/// The messages a browser sends, and any text at all in their place.
+namespace artery.protocol
+
+fn why(text: str) -> str { match try read(text) { .Ok(_) => "good", .Err(bad) => bad.why } }
+
+test "reads each message" {
+    assert read("{\"type\":\"join\",\"pass\":\"a.b.c\"}")? == .Join { pass: "a.b.c" }
+    assert read("{\"type\":\"resume\",\"token\":\"t\"}")? == .Resume { token: "t" }
+    assert read("{\"type\":\"mute\",\"track\":\"x\",\"muted\":true}")? == .Mute { track: "x", muted: true }
+    assert read("{\"type\":\"quality\",\"track\":\"x\",\"size\":\"none\"}")? == .Quality { track: "x", size: .Nothing }
+    assert read("{\"type\":\"leave\"}")? == .Leave && read(" {\"type\":\"ping\",\"more\":[{}]} ")? == .Ping
+    let offer = read("{\"type\":\"offer\",\"id\":7,\"sdp\":\"v=0\\r\\n\",\"sends\":[{\"mid\":\"0\",\"track\":\"voice\",\"muted\":false}],\"wants\":[{\"mid\":\"1\",\"track\":\"\"}]}")?
+    assert offer == .Offer { id: 7, sdp: "v=0\r\n", sends: [Sends { mid: "0", kind: .Voice, muted: false }], wants: [Wants { mid: "1", track: "" }] }
+    assert read("{\"type\":\"offer\",\"id\":7,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"1\",\"track\":\"x\",\"size\":\"small\"}]}")? == .Offer { id: 7, sdp: "", sends: [], wants: [Wants { mid: "1", track: "x", size: .Small }] }
+}
+
+test "says what's wrong with the rest" {
+    for text in ["", "null", "[]", "{}", "7", "{\"type\":7}", "{\"type\":\"dance\"}", "{\"type\":\"join\"}", "{\"type\":\"join\",\"pass\":null}", "{\"type\":\"mute\",\"track\":\"x\"}", "{\"type\":\"mute\",\"track\":\"x\",\"muted\":1}", "{\"type\":\"quality\",\"track\":\"x\",\"size\":\"huge\"}", "{\"type\":\"join\",\"pass\":\"${"a".repeat(8193)}\"}"] {
+        assert why(text) != "good"
+    }
+    let offered: [str] = [
+        "\"sends\":[],\"wants\":[]", "\"id\":-1,\"sdp\":\"\",\"sends\":[],\"wants\":[]", "\"id\":1,\"sends\":[],\"wants\":[]", "\"id\":1,\"sdp\":\"\",\"sends\":{},\"wants\":[]", "\"id\":1,\"sdp\":\"\",\"sends\":[]"
+        "\"id\":1,\"sdp\":\"\",\"sends\":[{\"mid\":\"0\",\"track\":\"tuba\",\"muted\":false}],\"wants\":[]", "\"id\":1,\"sdp\":\"\",\"sends\":[7],\"wants\":[]"
+        "\"id\":1,\"sdp\":\"\",\"sends\":[{\"mid\":\"0\",\"track\":\"voice\",\"muted\":false},{\"mid\":\"1\",\"track\":\"voice\",\"muted\":false}],\"wants\":[]"
+        "\"id\":1,\"sdp\":\"\",\"sends\":[{\"mid\":\"0\",\"track\":\"voice\",\"muted\":false}],\"wants\":[{\"mid\":\"0\",\"track\":\"\"}]"
+        "\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"a b\",\"track\":\"\"}]", "\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"\",\"track\":\"\"}]", "\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"0123456789abcdefg\",\"track\":\"\"}]"
+    ]
+    for rest in offered { assert why("{\"type\":\"offer\",$rest}") != "good" }
+    let many = Vec.filled<str>(257, "{\"mid\":\"0\",\"track\":\"\"}")
+    assert why("{\"type\":\"offer\",\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[${std.text.join(many, ",")}]}").contains("at most 256")
+    assert why("x".repeat(MAX_MESSAGE + 1)) == "The message is too long"
+}
+
+test "what's sent is JSON whatever people are called" {
+    for name in ["Maya", "\"},{\"", "\\", "\u{2028}🦤", "</script>"] {
+        let seen = Seen { device: "d", person: name.clone(), name: .Some(name.clone()), data: .Some("{\"a\":[1]}"), tracks: [TrackSeen { id: "t", kind: "voice", muted: false }] }
+        let whole = person_joined(seen)
+        for text in [whole.clone(), joined("d", "r", artery.passes.EVERYTHING, [seen]), refusal("c", name), track_ended(name, name), answer(1, name, [.Voice], [(.Camera, name.clone())])] { let _ = std.json.Value.parse(text)? }
+        let back = std.json.Value.parse(whole)?
+        assert back.get("person")?.get("name")?.as_str() == .Some(name.clone()) && back.get("person")?.get("data")?.get("a")?.len() == 1
+    }
+}
+
+test "any text at all is read or refused, and never a trap" {
+    let pieces: [str] = ["{", "}", "[", "]", ",", ":", "\"type\":", "\"offer\"", "\"join\"", "\"sends\":", "\"wants\":", "\"mid\":\"0\"", "\"track\":\"voice\"", "\"muted\":true", "\"id\":1", "\"id\":18446744073709551615", "\"sdp\":\"v=0\"", "null", "1e9", "\"\\ud83d\"", "\"", "\\", "\"pass\":\"\"", "[[[[[[[["]
+    verify.property(seed: 4, trials: 30_000) { mut t =>
+        let text = std.text.Builder.new()
+        if t.pick(2) == 0 { text.push_str("{\"type\":\"offer\",\"id\":1,\"sdp\":\"\",") }
+        for _ in 0..t.pick(20) { if t.pick(8) == 0 { text.push_str(t.utf8(12)) } else { text.push_str(pieces[t.pick(pieces.len())]) } }
+        let _ = why(text.to_str())
+        let _ = why("${text.to_str()}}")
+        true
+    }
+    assert why("[".repeat(MAX_MESSAGE)) == "The message isn't JSON"
+}

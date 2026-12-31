@@ -1,0 +1,48 @@
+/// The numbers of a stream whose source changes, wraps around, loses packets and gets them late.
+namespace artery.engine
+
+const MS: u64 = 1_000_000
+
+test "one source keeps its numbers, gaps and order included" {
+    let r = Rewriter {}
+    assert r.next(1, 65534, 1000, 48000, 0) == .Some((32766, 1000)) && r.next(1, 65535, 1960, 48000, 20 * MS) == .Some((32767, 1960))
+    assert r.next(1, 2, 4840, 48000, 80 * MS) == .Some((32770, 4840)) && r.next(1, 1, 3880, 48000, 81 * MS) == .Some((32769, 3880))
+    // From before the first one that went out.
+    assert r.next(1, 65533, 40, 48000, 90 * MS) == .None
+}
+
+test "another source follows on, and a silence keeps its length" {
+    let r = Rewriter {}
+    let _ = r.next(1, 100, 5000, 48000, 0)
+    assert r.next(2, 9000, 77, 48000, 1000 * MS) == .Some((101, 53000)) && r.next(2, 9002, 1997, 48000, 1040 * MS) == .Some((103, 54920))
+    assert r.next(2, 8999, 0, 48000, 1041 * MS) == .None
+    r.pause()
+    assert r.next(2, 9500, 900000, 48000, 3040 * MS) == .Some((104, 150920))
+}
+
+test "no number ever goes out twice, whatever comes" {
+    // The key and the number of a packet make its nonce, so a number that's used twice would open both packets.
+    verify.property(seed: 3, trials: 400) { mut t =>
+        let r = Rewriter {}
+        let used: Set<u16> = Set.new()
+        let source: u64 = 1
+        let sequence = t.pick(65536).to_u16()
+        let waiting: Vec<u16> = []
+        let now: u64 = 0
+        for _ in 0..3000 {
+            now += t.pick(40) * MS
+            match t.pick(200) {
+                0 => { source += 1; sequence = t.pick(65536).to_u16(); waiting.clear() }
+                1 => { r.pause(); waiting.clear() }
+                x if x <= 20 => { waiting.push(sequence); sequence = sequence.wrapping_add(1); continue }
+                x if x <= 30 => sequence = sequence.wrapping_add(1)
+                _ => ()
+            }
+            let is_late = !waiting.is_empty() && t.pick(4) == 0
+            let n = if is_late { waiting.pop() ?? sequence } else { sequence }
+            if !is_late { sequence = sequence.wrapping_add(1) }
+            if r.next(source, n, n.to_u32() * 960, 48000, now) is .Some((out, _)) { if !used.insert(out) { return false } }
+        }
+        true
+    }
+}

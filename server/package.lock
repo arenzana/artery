@@ -1,0 +1,317 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "blood_crypto"
+      url: "https://github.com/s4wave/blood-crypto"
+      version: "0.1.0"
+      commit: "011628053dee3d034823f11facdd32ff5ddfca72"
+      hash: "blake3:796a4c0f87a9fe6896f236c6aedf58fabf12f7dbb60431a9e72977a7a4c91fb9"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "crypto"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:af00622aba5fb0bfcf51ee42ca4ca2c5e69a596cde2d53a7b727f53084a3a581"
+      path: "pkg/crypto"
+    }
+    LockedDep {
+      name: "crypto.awslc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:522945444fa4dda4330c6cc7ae03d30b7dbd21d214aa90d0427304e9a1f42231"
+      path: "pkg/crypto/awslc"
+      deps: ["crypto"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "datachannel"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:8735d08c55426ba5cad3213e418144ae402f9926ee254872054edfcfc78f1ef3"
+      path: "datachannel"
+      deps: ["sctp"]
+    }
+    LockedDep {
+      name: "dtls"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:4430d9635b03756cdb03cd2f93cd531152118bbac74ba07fa0d130e7ef303f97"
+      path: "dtls"
+      deps: ["blood_crypto"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "fmtp"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:9521fb3060ab390e010d4fad4fed71d83fd5f51338ceeae1ac243e53bbbf7e4c"
+      path: "fmtp"
+    }
+    LockedDep {
+      name: "html"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:7b44134901587554e30a2448af4589fe8e8bf7d1c7ee732c5e4f19dc48d4404c"
+      path: "pkg/html"
+    }
+    LockedDep {
+      name: "http"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f5ffc6d8b65db77945d09d02f06f6831aa0c194062d2b468979c3ae94b0bf827"
+      path: "pkg/http"
+      deps: ["html", "schedule", "tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "ice"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:f1791f0b6e9efee8aaeae36e21276133ec68fac3a532ec308ed7d2c2d6f6cd8d"
+      path: "ice"
+      deps: ["blood_crypto", "stun"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "interceptor"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:f1fc0cea0c1665d3e30568690a52afc0fb9c867d405a3cd078c97fd5f653f0a2"
+      path: "interceptor"
+      deps: ["rtcp", "rtp"]
+    }
+    LockedDep {
+      name: "interceptor.nack"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:f8de18237c503a974d6fba0562b4ce5683e05cb23f067030301022aea65e09ce"
+      path: "interceptor/nack"
+      deps: ["interceptor", "rtcp", "rtp"]
+    }
+    LockedDep {
+      name: "interceptor.report"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:bcac15effa1cae570d36a42a75f4e96b8e1fed7a593d4be3f464da66ed961a30"
+      path: "interceptor/report"
+      deps: ["interceptor", "rtcp", "rtp"]
+    }
+    LockedDep {
+      name: "interceptor.standard"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:be6c4b2e5441e1fffceec9d181cf5e8c19ada5eefcaf15e34d211327d365c664"
+      path: "interceptor/standard"
+      deps: ["interceptor", "interceptor.nack", "interceptor.report", "interceptor.stats", "interceptor.twcc", "rtcp", "rtp"]
+    }
+    LockedDep {
+      name: "interceptor.stats"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:eddd97beac7da847f451cf3652685c243f591da23f5b37e3cc18ba36c65922f9"
+      path: "interceptor/stats"
+      deps: ["interceptor", "rtcp", "rtp"]
+    }
+    LockedDep {
+      name: "interceptor.twcc"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:31ce995f748b59c18f1ec272f4a2e92ab1552465dfcee14c3223f3f86b49fa97"
+      path: "interceptor/twcc"
+      deps: ["interceptor", "rtcp", "rtp", "sdp"]
+    }
+    LockedDep {
+      name: "jsep"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:69d955cee0cb550eab4175477ed2705f15dabb7b043cdeee429e56aa19be1f50"
+      path: "jsep"
+      deps: ["dtls", "ice", "rtcerr", "sdp"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "media_engine"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:c067461e30cfb2290c5c1a59ab6c6d648624f67e3657efe5e52e10bb82e51c31"
+      path: "media_engine"
+      deps: ["fmtp", "interceptor", "rtp", "sdp"]
+    }
+    LockedDep {
+      name: "media_pipeline"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:03a604a73bb2e6c7d7363475b098481709212d5baf4e20c6e6150aa0f77f0462"
+      path: "media_pipeline"
+      deps: ["interceptor", "media_engine", "media_pipeline.track", "rtcp", "rtp", "sdp"]
+    }
+    LockedDep {
+      name: "media_pipeline.track"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:e800c7d215d5c46ef4602125d95741d3f3ee5497092a7570c4ddfd907ae06701"
+      path: "media_pipeline/track"
+      deps: ["fmtp", "media_engine", "rtp"]
+    }
+    LockedDep {
+      name: "mux"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:eee0c913462826e4ac9b2ab5d4f9cf614f1268529834670b4f32e84fe2d7049a"
+      path: "mux"
+    }
+    LockedDep {
+      name: "rtcerr"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:58efa7bcb67a51dd234c3bf6a2a9454c0b945a24ed89880efc9350d96ab237e3"
+      path: "rtcerr"
+    }
+    LockedDep {
+      name: "rtcp"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:e4e12024a6bba513c480ebd3e4a5c2bd166d3c635ea7f0cd419a1f29ffc60eef"
+      path: "rtcp"
+    }
+    LockedDep {
+      name: "rtp"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:ca9129176de56328f48a1d45d9f499f528067ebb4abea12c49f306822b1a20f8"
+      path: "rtp"
+    }
+    LockedDep {
+      name: "schedule"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f100f2c5ecd7f5d72a682e2fef1eb601c3da48ea545c9463973704b392633b54"
+      path: "pkg/schedule"
+      caps: [.Clock]
+    }
+    LockedDep {
+      name: "sctp"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:ec3c1ca05e9af2f073092c9042f723590cb1858f2d793bf02cc0329534fe8c89"
+      path: "sctp"
+    }
+    LockedDep {
+      name: "sdp"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:8e8ed15577d78538c8814198cd09444c257c611b8b88b73086ae9d56796f80cd"
+      path: "sdp"
+    }
+    LockedDep {
+      name: "srtp"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:6c244e4e6d1e2e4ca293631f36fc4154297c5a0ef54c6079bcd2bc1227c66c69"
+      path: "srtp"
+      deps: ["blood_crypto"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "stats"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:6845e3c29f30d4502871f1fe7840d28bcd2667e5d68cfac5fb430257800a70f6"
+      path: "stats"
+      deps: ["interceptor.stats"]
+    }
+    LockedDep {
+      name: "stun"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:17c27aab3244547313ced2fe2a3b6a0658d3af9b44f8dc990ec9143b935d7ac6"
+      path: "stun"
+      deps: ["blood_crypto"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e819c8b5ba13c7f8092233cdf04727fa7374ea8a5cf4ad6a2a654943867ce2b1"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "tls.awslc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:98b8932e6a95c2ff68dc594a4225324963a6cd4fb8377d0703b2c62691bff8a5"
+      path: "pkg/tls/awslc"
+      deps: ["tls"]
+      caps: [.Fs, .Random]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "tls.io"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4e404bf6519c07ed4a0746f857b697c0511b27ac3f58b47780401f0741fff9e1"
+      path: "pkg/tls/io"
+      deps: ["tls"]
+      caps: [.Fs, .Net]
+    }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:11a28cbf2cb3c2915410378eaa02fb52e521b58189988a679ef5468294e0ca1f"
+      path: "pkg/verify"
+      test_only: true
+    }
+    LockedDep {
+      name: "webrtc_peer"
+      url: "https://github.com/s4wave/blood-webrtc"
+      version: "0.1.0"
+      commit: "3b036b34c0e54d55641d271441acfc529d3ce391"
+      hash: "blake3:5e99b0783941a0c5cdfa03d91177e57382c1704dd1078290bf9585989a8c39fd"
+      path: "peer"
+      deps: ["blood_crypto", "datachannel", "dtls", "ice", "interceptor", "interceptor.standard", "interceptor.stats", "jsep", "media_engine", "media_pipeline", "media_pipeline.track", "mux", "rtcerr", "rtcp", "rtp", "sctp", "sdp", "srtp", "stats"]
+      allow_ffi: true
+    }
+  ]
+}

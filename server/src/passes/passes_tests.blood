@@ -1,0 +1,155 @@
+/// Every rule of a pass, each refusal included, and any bytes at all in a pass's place.
+namespace artery.passes
+
+const NOW: i64 = 1_800_000_000
+const HS256: str = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+const SECRET: str = "a-secret-for-tests-that-is-long-enough"
+const OLD: str = "the-secret-before-that-one-0123456789"
+const OTHERS: str = "another-apps-secret-0123456789-abcdef"
+
+fn apps() -> Vec<App> {
+    [
+        App { key: "demo", secret: std.Redacted.new(SECRET.clone()), old_secret: .Some(std.Redacted.new(OLD.clone())) }
+        App { key: "other", secret: std.Redacted.new(OTHERS.clone()) }
+    ]
+}
+
+/// Signs claims as an app's server would.
+fn sign(header: str, claims: str, secret: str) -> str needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    let body = "${std.enc.base64_str(std.bytes.of_str(header), .UrlNoPad)}.${std.enc.base64_str(std.bytes.of_str(claims), .UrlNoPad)}"
+    let mac = blood_crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(body))?
+    "$body.${std.enc.base64_str(mac, .UrlNoPad)}"
+}
+
+/// The claims of a good pass, with more fields after them.
+fn claims(more: str) -> str { "{\"iss\":\"demo\",\"call\":\"kitchen\",\"sub\":\"user-1\",\"iat\":$NOW,\"exp\":${NOW + 300}$more}" }
+
+fn timed(iat: i64, exp: i64) -> str { "{\"iss\":\"demo\",\"call\":\"k\",\"sub\":\"u\",\"iat\":$iat,\"exp\":$exp}" }
+
+fn with(call: str, sub: str) -> str { "{\"iss\":\"demo\",\"call\":\"$call\",\"sub\":\"$sub\",\"iat\":$NOW,\"exp\":${NOW + 300}}" }
+
+fn checked(pass: str) -> Result<Pass, Refused> needs { blood_crypto.Native } { try check(pass, apps(), NOW) }
+
+fn code_of(header: str, body: str, secret: str) -> str needs { blood_crypto.Native } {
+    let .Ok(pass) = (try sign(header, body, secret)) else { return "couldn't sign" }
+    match checked(pass) { .Ok(_) => "good", .Err(r) => r.code() }
+}
+
+fn of_claims(body: str) -> str needs { blood_crypto.Native } { code_of(HS256, body, SECRET) }
+
+test "a good pass says who, where and what" {
+    provide { blood_crypto.Native } {
+        let pass = check(sign(HS256, claims(",\"name\":\"Maya 🦤\",\"data\":{\"a\":[1,2]},\"can\":[\"hear\",\"voice\"],\"until\":${NOW + 9000}"), SECRET)?, apps(), NOW)?
+        assert pass == Pass {
+            app: 0, call: "kitchen", person: "user-1", name: .Some("Maya 🦤"), data: .Some("{\"a\":[1,2]}"), can: Rights { hear: true, voice: true, camera: false, screen: false }
+            issued: NOW, expires: NOW + 300, until: .Some(NOW + 9000)
+        }
+        let least = check(sign(HS256, claims(""), SECRET)?, apps(), NOW)?
+        assert least.can == EVERYTHING && least.name == .None && least.data == .None && least.until == .None
+    }
+}
+
+test "both secrets work while one is changed, and no one else's" {
+    provide { blood_crypto.Native } {
+        assert code_of(HS256, claims(""), SECRET) == "good" && code_of(HS256, claims(""), OLD) == "good"
+        assert code_of(HS256, claims(""), OTHERS) == "pass-unsigned" && code_of(HS256, claims(""), "x") == "pass-unsigned"
+        let other = claims("").replace("demo", "other")
+        assert code_of(HS256, other, OTHERS) == "good" && code_of(HS256, other, SECRET) == "pass-unsigned" && code_of(HS256, other, OLD) == "pass-unsigned"
+        assert code_of(HS256, claims("").replace("demo", "nobody"), SECRET) == "pass-unsigned"
+    }
+}
+
+test "only HS256 is taken, whatever the header asks" {
+    provide { blood_crypto.Native } {
+        for header in [
+            "{\"alg\":\"none\"}", "{\"alg\":\"None\"}", "{\"alg\":\"hs256\"}", "{\"alg\":\"HS512\"}", "{\"alg\":\"RS256\"}", "{\"alg\":[\"HS256\"]}", "{\"typ\":\"JWT\"}", "{}", "[]", "null", ""
+            "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}", "{\"alg\":\"HS256\",\"b64\":false}", "{\"alg\":\"none\",\"alg\":\"HS256\"}", "{\"alg\":\"HS256\",\"alg\":\"none\"}", "{\"al\\u0067\":\"HS256\"}"
+        ] { assert code_of(header, claims(""), SECRET) == "pass-malformed" }
+        let whole = sign("{\"alg\":\"none\"}", claims(""), SECRET)?
+        let parts = whole.split(".")
+        for unsigned in ["${parts[0]}.${parts[1]}.", "${parts[0]}.${parts[1]}"] { assert (checked(unsigned)).err() == .Some(.Malformed) }
+        assert code_of("{\"alg\":\"HS256\",\"kid\":\"../../etc/passwd\",\"jku\":\"https://evil.example\"}", claims(""), SECRET) == "good"
+    }
+}
+
+test "its times are kept to the second" {
+    provide { blood_crypto.Native } {
+        assert of_claims(timed(NOW - 100, NOW + 1)) == "good" && of_claims(timed(NOW - 100, NOW)) == "pass-expired"
+        assert of_claims(timed(NOW, NOW + 600)) == "good" && of_claims(timed(NOW, NOW + 601)) == "pass-too-long"
+        assert of_claims(timed(NOW + 60, NOW + 120)) == "good" && of_claims(timed(NOW + 61, NOW + 120)) == "pass-too-soon"
+        assert of_claims(claims(",\"until\":${NOW + 1}")) == "good" && of_claims(claims(",\"until\":$NOW")) == "pass-over"
+        assert of_claims("{\"iss\":\"demo\",\"call\":\"k\",\"sub\":\"u\",\"iat\":$NOW.75,\"exp\":${NOW + 300}.5}") == "good"
+        for bad in ["\"$NOW\"", "null", "-5", "1e300", "99999999999999999999", "[]"] {
+            assert of_claims("{\"iss\":\"demo\",\"call\":\"k\",\"sub\":\"u\",\"iat\":$bad,\"exp\":${NOW + 300}}") == "pass-invalid"
+            assert of_claims("{\"iss\":\"demo\",\"call\":\"k\",\"sub\":\"u\",\"iat\":$NOW,\"exp\":$bad}") == "pass-invalid"
+            assert of_claims(claims(",\"until\":$bad")) == "pass-invalid"
+        }
+    }
+}
+
+test "what's required is, and every field has its limits" {
+    provide { blood_crypto.Native } {
+        for (field, body) in [
+            ("iat", "{\"iss\":\"demo\",\"call\":\"k\",\"sub\":\"u\",\"exp\":${NOW + 300}}"), ("exp", "{\"iss\":\"demo\",\"call\":\"k\",\"sub\":\"u\",\"iat\":$NOW}")
+            ("call", "{\"iss\":\"demo\",\"sub\":\"u\",\"iat\":$NOW,\"exp\":${NOW + 300}}"), ("sub", "{\"iss\":\"demo\",\"call\":\"k\",\"iat\":$NOW,\"exp\":${NOW + 300}}")
+        ] { assert checked(sign(HS256, body, SECRET)?).err() == .Some(.Field(field.clone())) }
+        assert of_claims(with("é".repeat(128), "u")) == "good" && of_claims(with("é".repeat(129), "u")) == "pass-invalid"
+        assert of_claims(with("k", "u".repeat(128))) == "good" && of_claims(with("k", "u".repeat(129))) == "pass-invalid"
+        assert of_claims(with("", "u")) == "pass-invalid" && of_claims(with("k", "")) == "pass-invalid" && of_claims(with("a\\nb", "u")) == "pass-invalid" && of_claims(with("k", "a\\u0000")) == "pass-invalid"
+        assert of_claims(claims(",\"name\":\"${"n".repeat(128)}\"")) == "good" && of_claims(claims(",\"name\":\"${"n".repeat(129)}\"")) == "pass-invalid"
+        assert of_claims(claims(",\"data\":\"${"d".repeat(1022)}\"")) == "good" && of_claims(claims(",\"data\":\"${"d".repeat(1023)}\"")) == "pass-invalid"
+        for can in ["[\"hear\",\"fly\"]", "\"hear\"", "[1]", "null", "{}", "[[\"hear\"]]", "[\"Hear\"]"] { assert of_claims(claims(",\"can\":$can")) == "pass-invalid" }
+        assert of_claims(claims(",\"can\":[]")) == "good" && of_claims(claims(",\"nbf\":5,\"aud\":\"x\"")) == "good"
+        assert of_claims("{\"iss\":7}") == "pass-unsigned" && of_claims("[]") == "pass-unsigned" && of_claims("nonsense") == "pass-unsigned"
+    }
+}
+
+test "a field that comes twice is refused, escapes and all" {
+    provide { blood_crypto.Native } {
+        assert of_claims(claims(",\"sub\":\"someone-else\"")) == "pass-malformed"
+        assert of_claims(claims(",\"s\\u0075b\":\"someone-else\"")) == "pass-malformed"
+    }
+}
+
+test "a pass that was changed anywhere isn't signed" {
+    provide { blood_crypto.Native } {
+        let pass = sign(HS256, claims(",\"can\":[\"hear\"]"), SECRET)?
+        let dot = pass.len() - 44
+        for i in 0..pass.len() {
+            // The last letter of each part holds bits that count for nothing, which a strict reader refuses anyhow.
+            let was = pass.byte(i)
+            if was == '.' { continue }
+            let bytes = std.bytes.of_str(pass)
+            bytes[i] = if was == 'A' { 'B' } else { 'A' }
+            assert checked(std.text.from_utf8(bytes)?).is_err()
+        }
+        assert dot > 0 && checked("$pass ").is_err() && checked(" $pass").is_err() && checked("$pass.").is_err() && checked("$pass=").is_err() && checked("").is_err()
+        assert checked("a".repeat(MAX_PASS + 1)).err() == .Some(.Malformed)
+    }
+}
+
+test "any text at all is refused, or is a pass, and never a trap" {
+    provide { blood_crypto.Native } {
+        let good = sign(HS256, claims(",\"data\":[1],\"can\":[\"hear\"],\"until\":${NOW + 60}"), SECRET)?
+        let pieces: [str] = ["{", "}", "[", "]", "\"iss\":\"demo\"", ",", "\"iat\":", "\"exp\":", "1800000000", "\"can\":[", "\"hear\"", "\"data\":", "null", "1e999", "\\ud800", "\"", "\"call\":\"a\"", "\"sub\":\"b\"", ":", "-", "\"until\":0.1", "true"]
+        verify.property(seed: 1, trials: 20_000) { mut t =>
+            match t.pick(3) {
+                // Random text.
+                0 => { let _ = checked(t.utf8(200)) }
+                // A good pass with a few bytes changed.
+                1 => {
+                    let bytes = std.bytes.of_str(good)
+                    for _ in 0..1 + t.pick(4) { let at = t.pick(bytes.len()); bytes[at] = 33 + t.pick(90).to_u8() }
+                    if (try std.text.from_utf8(bytes)) is .Ok(text) { if checked(text).is_ok() && text != good { return false } }
+                }
+                // Claims made of anything, and signed.
+                _ => {
+                    let body = "{"
+                    for _ in 0..t.pick(24) { body.push(pieces[t.pick(pieces.len())]) }
+                    let _ = of_claims("$body}")
+                }
+            }
+            true
+        }
+    }
+}

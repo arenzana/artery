@@ -4,3 +4,8 @@
 *.op.env
 *.log
 .DS_Store
+node_modules
+client/dist
+apps.json
+server/build
+test/load/load

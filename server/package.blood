@@ -1,0 +1,37 @@
+/// Artery passes voice, cameras and screens between the people in a call.
+Package {
+    name: "artery"
+    version: "0.1.0"
+    src: "src"
+    entry: "artery.main"
+    toolchain: "0.0.28"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "webrtc_peer", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "peer" }, allow_ffi: true }
+        Dep { name: "ice", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "ice" }, allow_ffi: true }
+        Dep { name: "jsep", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "jsep" }, allow_ffi: true }
+        Dep { name: "sdp", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "sdp" } }
+        Dep { name: "rtp", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "rtp" } }
+        Dep { name: "rtcp", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "rtcp" } }
+        Dep { name: "stun", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "stun" }, allow_ffi: true }
+        Dep { name: "dtls", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "dtls" }, allow_ffi: true }
+        Dep { name: "srtp", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "srtp" }, allow_ffi: true }
+        Dep { name: "mux", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "mux" } }
+        Dep { name: "media_engine", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "media_engine" } }
+        Dep { name: "media_pipeline", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "media_pipeline" } }
+        Dep { name: "media_pipeline.track", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "media_pipeline/track" } }
+        Dep { name: "interceptor", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "interceptor" } }
+        Dep { name: "interceptor.standard", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "interceptor/standard" } }
+        Dep { name: "rtcerr", source: .Git { url: "https://github.com/s4wave/blood-webrtc", rev: "3b036b34c0e54d55641d271441acfc529d3ce391", path: "rtcerr" } }
+        Dep { name: "blood_crypto", source: .Git { url: "https://github.com/s4wave/blood-crypto", rev: "011628053dee3d034823f11facdd32ff5ddfca72" }, allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

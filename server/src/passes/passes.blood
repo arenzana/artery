@@ -1,0 +1,290 @@
+/// Passes: the signed notes that let somebody into a call. They're JSON Web Tokens, signed with HMAC-SHA256 and with
+/// nothing else, whatever their header asks for.
+namespace artery.passes
+
+/// The longest a pass may be, in bytes, before it's looked at.
+pub const MAX_PASS: u64 = 8192
+/// How far ahead of its signing a pass may expire, in seconds.
+pub const MAX_LIFE: i64 = 600
+/// How far the clock of the app's server may be ahead of this one, in seconds.
+pub const SKEW: i64 = 60
+/// The most characters in a call's id, a person's id and a name.
+pub const MAX_ID: u64 = 128
+/// The most bytes of `data`, as it's written in the pass.
+pub const MAX_DATA: u64 = 1024
+/// The fewest characters in an app's secret.
+pub const MIN_SECRET: u64 = 32
+
+/// Where an app's webhooks go, and what they're signed with.
+pub struct Webhook { pub url: str, pub key: std.Redacted<Vec<u8>> }
+
+/// One app that uses this Artery.
+pub struct App {
+    pub key: str
+    pub secret: std.Redacted<str>
+    /// Taken too, while the app changes its secret.
+    pub old_secret: Option<std.Redacted<str>> = .None
+    pub webhook: Option<Webhook> = .None
+    pub max_people: u64 = 25
+    pub max_calls: u64 = 50
+}
+
+/// What somebody may do in a call.
+@derive(Copy, Eq, Show)
+pub struct Rights { pub hear: bool, pub voice: bool, pub camera: bool, pub screen: bool }
+
+pub const EVERYTHING: Rights = Rights { hear: true, voice: true, camera: true, screen: true }
+pub const NOTHING: Rights = Rights { hear: false, voice: false, camera: false, screen: false }
+
+/// A pass that was signed by its app and is good now.
+@derive(Eq, Show)
+pub struct Pass {
+    /// The app's place in the list of apps.
+    pub app: u64
+    pub call: str
+    pub person: str
+    pub name: Option<str>
+    /// JSON of the app's own, which was checked to be JSON.
+    pub data: Option<str>
+    pub can: Rights
+    /// Seconds since 1970, as are the two below.
+    pub issued: i64
+    pub expires: i64
+    pub until: Option<i64>
+}
+
+/// Why a pass isn't good.
+@derive(Eq, Show)
+pub enum Refused {
+    Malformed
+    /// Whose app isn't here, or that this app didn't sign. They're one, so that nobody learns which apps there are.
+    Unsigned
+    Expired
+    /// Signed later than now, by more than `SKEW`.
+    TooSoon
+    /// Good for longer than `MAX_LIFE`.
+    TooLong
+    /// Its `until` has passed.
+    Over
+    /// The field that breaks a rule.
+    Field(str)
+}
+
+/// The code of a refusal, which never changes.
+pub fn Refused.code(r: Refused) -> str {
+    match r {
+        .Malformed => "pass-malformed"
+        .Unsigned => "pass-unsigned"
+        .Expired => "pass-expired"
+        .TooSoon => "pass-too-soon"
+        .TooLong => "pass-too-long"
+        .Over => "pass-over"
+        .Field(_) => "pass-invalid"
+    }
+}
+
+/// What's wrong, for whoever is building an app.
+pub fn Refused.words(r: Refused) -> str {
+    match r {
+        .Malformed => "The pass isn't a JWT signed with HS256"
+        .Unsigned => "The pass wasn't signed by an app that's known here"
+        .Expired => "The pass has expired"
+        .TooSoon => "The pass was signed in the future: compare the clocks of your server and this one"
+        .TooLong => "The pass expires more than 10 minutes after it was signed"
+        .Over => "The pass's time in the call is over"
+        .Field(name) => "The pass's `$name` is missing, or breaks its rule"
+    }
+}
+
+/// Whether text may be the id of a call or a person. Ids go into the API's addresses, where proxies change a slash, a
+/// backslash and a dot or space at the end, even when they're escaped.
+pub fn is_id(text: str) -> bool { is_plain(text) && !text.contains("/") && !text.contains("\\") && !text.ends_with(".") && !text.ends_with(" ") }
+
+/// Whether text may be a name: up to `MAX_ID` characters, not empty, and none of them a control character.
+pub fn is_plain(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_ID * 4 { return false }
+    let count: u64 = 0
+    for c in text.chars() {
+        let n: u32 = c
+        if n < 32 || (n >= 127 && n < 160) { return false }
+        count += 1
+    }
+    count <= MAX_ID
+}
+
+/// Reads one of the rights by its name.
+pub fn Rights.with(r: Rights, name: str) -> Option<Rights> {
+    match name {
+        "hear" => .Some(Rights { hear: true, ..r })
+        "voice" => .Some(Rights { voice: true, ..r })
+        "camera" => .Some(Rights { camera: true, ..r })
+        "screen" => .Some(Rights { screen: true, ..r })
+        _ => .None
+    }
+}
+
+/// The names of the rights, in their order.
+pub fn Rights.names(r: Rights) -> Vec<str> {
+    let names: Vec<str> = []
+    if r.hear { names.push("hear") }
+    if r.voice { names.push("voice") }
+    if r.camera { names.push("camera") }
+    if r.screen { names.push("screen") }
+    names
+}
+
+/// Reads a list of rights. Anything else in it isn't let through, as a mistyped right would be missed.
+pub fn read_rights(c: std.json.Cursor) -> Option<Rights> {
+    let rights = NOTHING
+    let read: Result<bool, std.json.Bad> = try {
+        if c.kind()? != .Array { return .None }
+        let items = c
+        let count: u64 = 0
+        while items.next_elem()? is .Some(item) {
+            count += 1
+            if count > 16 { return .None }
+            let .Some(more) = rights.with(item.as_str()?) else { return .None }
+            rights = more
+        }
+        true
+    }
+    if read is .Ok(_) { .Some(rights) } else { .None }
+}
+
+/// The claims as they were read, before any of them is believed or checked.
+priv struct Claims {
+    priv iss: Option<str> = .None
+    priv call: Option<str> = .None
+    priv sub: Option<str> = .None
+    priv name: Option<str> = .None
+    priv data: Option<str> = .None
+    priv can: Rights = EVERYTHING
+    priv iat: Option<i64> = .None
+    priv exp: Option<i64> = .None
+    priv until: Option<i64> = .None
+}
+
+/// A moment in whole seconds. RFC 7519 allows fractions, which are cut off.
+priv fn moment(c: std.json.Cursor) -> Option<i64> {
+    if (try c.as_i64()) is .Ok(n) { return if n >= 0 && n < 100_000_000_000 { .Some(n) } else { .None } }
+    let .Ok(n) = (try c.as_f64()) else { return .None }
+    if n >= 0.0 && n < 100_000_000_000.0 { .Some(n.to_i64()) } else { .None }
+}
+
+/// The name of a field. One written with escapes is refused: no app needs them, and they'd hide a name that comes twice.
+fn key_of(field: std.json.Field) -> Option<str> {
+    if field.key_raw.any({ b => b == '\\' }) { return .None }
+    (try std.text.from_utf8_slice(field.key_raw)).ok()
+}
+
+/// Reads the claims. A field that comes twice is refused, as two readers could take a different one.
+priv fn read_claims(bytes: [u8]) -> Claims fails { Refused } {
+    let .Ok(text) = (try std.text.from_utf8_slice(bytes)) else { fail .Malformed }
+    let .Ok(whole) = (try std.json.Value.parse(text)) else { fail .Malformed }
+    if !whole.is_object() { fail .Malformed }
+    let claims = Claims {}
+    let seen: Vec<str> = []
+    let c = std.json.Cursor.new(bytes)
+    loop {
+        let .Ok(next) = (try c.next_field()) else { fail .Malformed }
+        let .Some(field) = next else { break }
+        let key = key_of(field) ?? fail .Malformed
+        if seen.len() >= 64 || seen.contains(key) { fail .Malformed }
+        let v = field.value
+        match key {
+            "iss" => claims.iss = .Some((try v.as_str()).ok() ?? fail .Field("iss"))
+            "call" => claims.call = .Some((try v.as_str()).ok() ?? fail .Field("call"))
+            "sub" => claims.sub = .Some((try v.as_str()).ok() ?? fail .Field("sub"))
+            "name" => claims.name = .Some((try v.as_str()).ok() ?? fail .Field("name"))
+            "data" => {
+                let .Ok(raw) = (try v.raw()) else { fail .Field("data") }
+                if raw.len() > MAX_DATA { fail .Field("data") }
+                claims.data = (try std.text.from_utf8_slice(raw)).ok()
+            }
+            "can" => claims.can = read_rights(v) ?? fail .Field("can")
+            "iat" => claims.iat = .Some(moment(v) ?? fail .Field("iat"))
+            "exp" => claims.exp = .Some(moment(v) ?? fail .Field("exp"))
+            "until" => claims.until = .Some(moment(v) ?? fail .Field("until"))
+            _ => ()
+        }
+        seen.push(key)
+    }
+    claims
+}
+
+/// Whether the header asks for HS256 and nothing that has to be understood, as RFC 7515 says of `crit`.
+priv fn is_our_header(bytes: [u8]) -> bool {
+    let read: Result<bool, std.json.Bad> = try {
+        let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return false }
+        if !std.json.Value.parse(text)?.is_object() { return false }
+        let alg: Option<str> = .None
+        let c = std.json.Cursor.new(bytes)
+        while c.next_field()? is .Some(field) {
+            let key = key_of(field) ?? return false
+            if key == "crit" || key == "b64" { return false }
+            if key == "alg" {
+                if alg is .Some(_) { return false }
+                alg = .Some(field.value.as_str()?)
+            }
+        }
+        alg == .Some("HS256")
+    }
+    read is .Ok(true)
+}
+
+/// Whether one of the app's secrets made the signature.
+priv fn is_signed(app: App, body: [u8], signature: [u8]) -> bool needs { blood_crypto.Native } {
+    // Both are always worked out, so that how long it takes doesn't say which one was right.
+    let first = is_signed_with(app.secret, body, signature)
+    let second = if app.old_secret is .Some(old) { is_signed_with(old, body, signature) } else { false }
+    first || second
+}
+
+priv fn is_signed_with(secret: std.Redacted<str>, body: [u8], signature: [u8]) -> bool needs { blood_crypto.Native } {
+    let .Ok(right) = (try blood_crypto.hmac_sha256(std.bytes.of_str(secret.expose()), body)) else { return false }
+    blood_crypto.constant_time_eq(right, signature)
+}
+
+/// Checks a pass at a time in seconds since 1970. What's in it is believed only once its signature is right.
+pub fn check(text: str, apps: [App], now: i64) -> Pass needs { blood_crypto.Native } fails { Refused } {
+    // Three parts, of the URL's alphabet and with no padding.
+    if text.len() > MAX_PASS { fail .Malformed }
+    let bytes = std.bytes.of_str(text)
+    let parts = text.split(".")
+    if parts.len() != 3 { fail .Malformed }
+    let decoded: Vec<Vec<u8>> = []
+    for part in parts {
+        let .Ok(raw) = (try std.enc.base64_decode_vec(std.bytes.of_str(part), .UrlNoPad)) else { fail .Malformed }
+        decoded.push(raw)
+    }
+    if !is_our_header(decoded[0]) || decoded[2].len() != 32 { fail .Malformed }
+
+    // Only the app's key is read before the signature, to know whose secret to try.
+    let named = try read_claims(decoded[1])
+    let key: Option<str> = if named is .Ok(c) { c.iss.clone() } else { app_named_in(decoded[1]) }
+    let place = apps.find_index { a => key == .Some(a.key.clone()) }
+    let signed = bytes.view_of()[0..parts[0].len() + 1 + parts[1].len()]
+    let .Some(app) = place else { fail .Unsigned }
+    if !is_signed(apps[app], signed, decoded[2]) { fail .Unsigned }
+    let claims = named?
+
+    // Its times, then its fields.
+    let issued = claims.iat ?? fail .Field("iat")
+    let expires = claims.exp ?? fail .Field("exp")
+    if expires <= now { fail .Expired }
+    if issued > now + SKEW { fail .TooSoon }
+    if expires - issued > MAX_LIFE { fail .TooLong }
+    if claims.until is .Some(end) { if end <= now { fail .Over } }
+    let call = claims.call ?? fail .Field("call")
+    let person = claims.sub ?? fail .Field("sub")
+    if !is_id(call) { fail .Field("call") }
+    if !is_id(person) { fail .Field("sub") }
+    if claims.name is .Some(name) { if !is_plain(name) { fail .Field("name") } }
+    Pass { app, call, person, name: claims.name.clone(), data: claims.data.clone(), can: claims.can, issued, expires, until: claims.until }
+}
+
+/// The app's key in claims that break some rule, so that whoever signed them hears which one.
+priv fn app_named_in(bytes: [u8]) -> Option<str> {
+    let read: Result<Option<str>, std.json.Bad> = try std.json.Cursor.new(bytes).opt_str("iss")
+    read.ok() ?? .None
+}

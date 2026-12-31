@@ -1,0 +1,420 @@
+/// One browser's connection for media: ICE, DTLS, SRTP and the descriptions, over the library's state machines. It opens no
+/// socket and reads no clock, so that tests can run it without either.
+namespace artery.media
+
+/// The most bytes in a datagram that's read. Media stays under the usual 1500 of a network.
+pub const MAX_DATAGRAM: u64 = 2048
+/// The number of the one socket, for the library, which can have several.
+const LINK: u64 = 0
+const LINK_V6: u64 = 1
+const LINK_TCP: u64 = 2
+
+/// How long the address in use has to be quiet before another one takes its place, and how often that can happen before the
+/// browser has to start its search for a way again. The ICE package keeps to 100 addresses.
+const QUIET_BEFORE_MOVE_NS: u64 = 400_000_000
+const MAX_MOVES: u64 = 90
+/// Browsers check the address they use every 2.5 seconds at the slowest, or every 5 in Firefox, which names its choice only
+/// once. So after this long, with checks from elsewhere, it has moved, and has to be told to search again.
+const QUIET_BEFORE_RESTART_NS: u64 = 3_500_000_000
+const RESTART_EVERY_NS: u64 = 5_000_000_000
+/// Above the priority of any address that's ours (RFC 8445, 5.1.2), and with room to count up from.
+const MOVED_PRIORITY: u32 = 2_140_000_000
+
+/// The number, to the ICE package, of the socket that an address is reached by: there's one for each family, and
+/// one for TCP, whose connections have addresses from 240.0.0.0/4 that stand for them.
+fn link_for(address: std.sys.SocketAddr) -> u64 {
+    let .V4 { ip, .. } = address else { return LINK_V6 }
+    if ip.octets()[0] >= 240 { LINK_TCP } else { LINK }
+}
+/// How long a browser may leave our checks unanswered, as RFC 7675 has it, and until it's called disconnected.
+const CONSENT_NS: u64 = 30_000_000_000
+const QUIET_NS: u64 = 5_000_000_000
+
+/// What this server signs its DTLS handshakes with. It's made at each start and never kept.
+pub struct Certificate { pub certificate: Vec<u8>, pub key: std.Redacted<Vec<u8>> }
+
+/// A year is more than any server runs, and browsers check only the fingerprint.
+pub fn new_certificate() -> Certificate needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    let made = blood_crypto.ecdsa_self_signed(365)?
+    Certificate { certificate: made.certificate_pem.clone(), key: std.Redacted.new(made.key_pem.clone()) }
+}
+
+/// A datagram to send.
+pub struct Sent { pub to: std.sys.SocketAddr, pub packet: Vec<u8> }
+
+/// What a connection came to, for whoever owns it.
+pub enum Heard {
+    /// The browser is at another address than the one in use, and only a restart of ICE gets there.
+    Astray
+    /// Media that arrived in a section, in one of its sizes.
+    Media { transceiver: u64, layer: u64, packet: rtp.Packet }
+    /// A receiver can't go on without a whole picture of a stream that we send it.
+    PictureWanted { ssrc: u32 }
+    /// The state as a whole changed.
+    State(webrtc_peer.ConnectionState)
+}
+
+/// Why an offer was refused.
+@derive(Copy, Eq, Show)
+pub enum Refused { Description, Broken }
+
+/// A stream that's sent to the browser.
+@derive(Copy, Eq, Show)
+pub struct Lane { pub ssrc: u32, pub payload_type: u8 }
+
+pub linear struct Link {
+    priv connection: webrtc_peer.Connection
+    priv agent: ice.Agent
+    /// The names that packets find this connection by: the present one, and during a restart the one before.
+    pub ufrag: str
+    pub former: Option<str>
+    /// Set when `ufrag` changed, for whoever keeps the router.
+    pub renamed: bool
+    /// Where the browser can reach us.
+    priv addresses: Vec<std.sys.SocketAddr>
+    priv tcp: Vec<std.sys.SocketAddr>
+    /// When the address in use was last heard, the address that the browser moved to, and how often it did.
+    priv route_heard: u64 = 0
+    priv moved_to: Option<std.sys.SocketAddr> = .None
+    priv moves: u64 = 0
+    /// When it last checked from an address that isn't in use, without a move, and when it was last told to search again.
+    priv elsewhere_at: u64 = 0
+    priv told_at: u64 = 0
+    /// When something has to be done, if nothing arrives before.
+    pub due: u64
+    priv flight: Flight
+    /// The last offer, whose sections the answer has to keep to.
+    priv offer: str = ""
+}
+
+/// Opus and VP8, which every browser has. One codec of each means that whatever one sends, all can play.
+fn codecs() -> media_engine.MediaEngine {
+    let engine = media_engine.MediaEngine.new()
+    let transport = interceptor.Feedback { kind: "transport-cc" }
+    let opus = media_engine.Codec { mime_type: media_engine.MIME_OPUS, clock_rate: 48000, channels: 2, fmtp: "minptime=10;useinbandfec=1", feedback: [transport.clone()] }
+    let vp8 = media_engine.Codec {
+        mime_type: media_engine.MIME_VP8, clock_rate: 90000
+        feedback: [transport, interceptor.Feedback { kind: "ccm", parameter: "fir" }, interceptor.Feedback { kind: "nack" }, interceptor.Feedback { kind: "nack", parameter: "pli" }]
+    }
+    // Numbers that differ and are in range can't be refused.
+    engine.register_codec(media_engine.Format { payload_type: 111, codec: opus }, .Audio) ?? ()
+    engine.register_codec(media_engine.Format { payload_type: 96, codec: vp8 }, .Video) ?? ()
+    engine.register_codec(media_engine.Format { payload_type: 97, codec: media_engine.Codec { mime_type: media_engine.MIME_RTX, clock_rate: 90000, fmtp: "apt=96" } }, .Video) ?? ()
+    // How loud somebody is isn't asked for, so browsers don't say, and this server can't tell who's speaking.
+    for uri in [sdp.URI_TRANSPORT_CC, sdp.URI_SDES_MID] { engine.register_extension(uri, .Audio, .SendRecv) ?? () }
+    for uri in [sdp.URI_TRANSPORT_CC, sdp.URI_SDES_MID, sdp.URI_SDES_RTP_STREAM_ID, sdp.URI_SDES_REPAIRED_RTP_STREAM_ID] { engine.register_extension(uri, .Video, .SendRecv) ?? () }
+    engine
+}
+
+/// What we sent last of the DTLS handshake, to send again when it may have been lost. OpenSSL does that by itself, but waits
+/// for a second, then two, then four, which left people without sound for fifteen seconds on a bad network. Browsers begin
+/// with 50 ms. A datagram that comes twice is dropped by its record number, so it costs nothing but its bytes.
+struct Flight {
+    datagrams: Vec<Vec<u8>> = []
+    sent: u64 = 0
+    due: u64 = std.u64.MAX
+    /// Whether the browser has said anything since. What we send after that is another flight.
+    is_heard: bool = true
+}
+
+const RESENDS: u64 = 6
+const RESEND_NS: u64 = 50_000_000
+const MAX_FLIGHT: u64 = 16
+
+/// Whether a datagram is DTLS, by its first byte (RFC 7983).
+fn is_dtls(packet: [u8]) -> bool { !packet.is_empty() && packet[0] >= 20 && packet[0] <= 63 }
+
+fn Flight.add(mut f: Flight, packet: [u8], now: u64) {
+    if f.is_heard || f.datagrams.len() >= MAX_FLIGHT { f.datagrams.clear(); f.sent = 0; f.is_heard = false }
+    f.datagrams.push(packet.to_vec())
+    f.due = now + RESEND_NS
+}
+
+/// What to send again now, a few times and each time later.
+fn Flight.again(mut f: Flight, now: u64) -> Vec<Vec<u8>> {
+    if f.due > now { return [] }
+    f.sent += 1
+    f.due = if f.sent >= RESENDS { std.u64.MAX } else { now + (RESEND_NS << std.num.min(f.sent, 3)) }
+    f.datagrams.clone()
+}
+
+/// The codec of a kind of media. Its number is the browser's to choose, and differs between them, so it's the library that
+/// finds the browser's own once it has agreed.
+fn codec_of(l: Link, transceiver: u64) -> Option<media_engine.Codec> {
+    if transceiver >= l.connection.transceivers().len() { return .None }
+    let t: view media_pipeline.Transceiver = l.connection.transceivers()[transceiver]
+    let wanted: str = if t.kind() == .Audio { media_engine.MIME_OPUS } else { media_engine.MIME_VP8 }
+    for f in codecs().formats(t.kind()).formats() { if f.codec.is(wanted) { return .Some(f.codec.clone()) } }
+    .None
+}
+
+/// Opens a connection for a browser that hasn't offered anything yet. `now` is the monotonic time in nanoseconds, and
+/// `unix` is the time of day.
+pub fn Link.open(number: u64, certificate: Certificate, addresses: Vec<std.sys.SocketAddr>, tcp: Vec<std.sys.SocketAddr>, now: u64, unix: u64) -> Link
+    needs { blood_crypto.Native } fails { blood_crypto.CryptoError, rtcerr.Error, ice.Error }
+{
+    let names = ice.Credentials.from_random(blood_crypto.random_bytes(ice.RANDOM_BYTES)?)
+    // The browser begins the handshake, since it's the quicker to try again when a packet is lost.
+    let config = webrtc_peer.Config { connection: number, answering_role: .Some(.Server) }
+    let identity = webrtc_peer.Identity { certificate_pem: certificate.certificate.clone(), key_pem: certificate.key.expose().to_owned(), credentials: names.clone() }
+    let agent = ice.Agent.new(ice.Config { consent_timeout: CONSENT_NS, disconnected_timeout: QUIET_NS }, names.clone(), blood_crypto.random_bytes(64)?)?
+    let connection = webrtc_peer.Connection.new(config, codecs(), identity, blood_crypto.random_bytes(webrtc_peer.SEED_SIZE)?, webrtc_peer.Start { now, unix: std.num.max(unix, now) })?
+    Link { connection: move connection, agent, ufrag: names.ufrag.clone(), former: .None, renamed: true, addresses: addresses.clone(), tcp: tcp.clone(), due: std.u64.MAX, flight: Flight {} }
+}
+
+/// Tells the browser that it's over, and lets go of everything.
+pub fn Link.close(move l: Link, now: u64, mut out: Vec<Sent>) needs { blood_crypto.Native } {
+    let heard: Vec<Heard> = []
+    l.connection.close(now)
+    l.drive(now, mut out, mut heard)
+    let Link { connection, .. } = move l
+    connection.free()
+}
+
+/// Our addresses, as candidates of this connection's agent.
+fn give_addresses(mut l: Link, now: u64) needs { blood_crypto.Native } {
+    for address in l.addresses.clone() {
+        l.agent.apply(.AddLocal { candidate: ice.Candidate.from_socket(.Host, .Udp, .None, address), link: link_for(address) }, now) ?? ()
+    }
+    for address in l.tcp.clone() {
+        l.agent.apply(.AddLocal { candidate: ice.Candidate.from_socket(.Host, .Tcp, .Some(.Passive), address), link: LINK_TCP }, now) ?? ()
+    }
+    for effect in move l.agent.take_effects() {
+        match move effect {
+            .Gathered(candidate) => l.connection.local_candidate(move candidate)
+            _ => ()
+        }
+    }
+    l.connection.gathering_done()
+}
+
+/// Carries out what the state machines ask for, until they ask for nothing more.
+fn Link.drive(mut l: Link, now: u64, mut out: Vec<Sent>, mut heard: Vec<Heard>) needs { blood_crypto.Native } {
+    // Each turn ends one round of a handshake, so a few are always enough. The bound is for faults.
+    for _ in 0..64 {
+        let effects = l.connection.take_effects()
+        if effects.is_empty() { break }
+        for effect in move effects {
+            match move effect {
+                .Transmit { packet } => if l.agent.route() is .Some(route) {
+                    if is_dtls(packet) { l.flight.add(packet, now) }
+                    out.push(Sent { to: route.to, packet: move packet })
+                }
+                .Gather => give_addresses(mut l, now)
+                .RestartIce { local } => {
+                    l.former = .Some(l.ufrag.clone())
+                    l.ufrag = local.ufrag.clone()
+                    l.renamed = true
+                    l.agent.apply(.Restart { local: move local }, now) ?? ()
+                    l.moved_to = .None
+                    l.moves = 0
+                    l.elsewhere_at = 0
+                    give_addresses(mut l, now)
+                }
+                .StartIce { controlling, remote } => l.agent.apply(.Start { controlling, remote: move remote }, now) ?? ()
+                // Whoever's in a call could name any address there, and we'd knock on it. The browser knocks first instead,
+                // and that shows where it is.
+                .AddCandidate { .. } => ()
+                .CloseIce => l.agent.apply(.Close, now) ?? ()
+            }
+        }
+        l.obey_agent(now, mut out)
+    }
+    for event in move l.connection.take_events() {
+        match move event {
+            .Media { transceiver, track, packet, .. } => heard.push(.Media { transceiver, layer: track, packet: move packet })
+            .ConnectionStateChanged { state } => heard.push(.State(state))
+            .Control { packets } => for p in packets {
+                match p {
+                    .PictureLoss(loss) => heard.push(.PictureWanted { ssrc: loss.media_ssrc })
+                    .FullIntraRequest(asked) => for e in asked.entries { heard.push(.PictureWanted { ssrc: e.ssrc }) }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+    if l.astray_at() <= now { l.told_at = now; heard.push(.Astray) }
+    let agent = std.num.min(l.agent.next_deadline() ?? std.u64.MAX, l.astray_at())
+    let connection = l.connection.next_deadline(now) ?? std.u64.MAX
+    l.due = std.num.min(std.num.min(agent, connection), l.flight.due)
+}
+
+/// Does what the ICE agent asks for.
+fn Link.obey_agent(mut l: Link, now: u64, mut out: Vec<Sent>) needs { blood_crypto.Native } {
+    for effect in move l.agent.take_effects() {
+        match move effect {
+            .Transmit { to, packet, .. } => out.push(Sent { to, packet: move packet })
+            .Data { packet } => { if is_dtls(packet) { l.flight.is_heard = true }; l.connection.receive(move packet, now) }
+            .Selected { local, remote } => { l.former = .None; l.renamed = true; l.connection.selected(move local, move remote, now) }
+            .Changed { state } => l.connection.ice_state(state)
+            .Gathered { .. } | .Resolve { .. } => ()
+        }
+    }
+}
+
+/// Whether this is a check that the browser signed, and if so, whether it says that it uses the address that it came from.
+fn Link.choice_in(l: Link, packet: [u8]) -> Option<bool> needs { blood_crypto.Native } {
+    if !stun.is_message(packet) { return .None }
+    let .Ok(message) = try stun.Message.decode(packet) else { return .None }
+    if message.kind().class != .Request || (try message.check_integrity(std.bytes.of_str(l.agent.credentials().password))).is_err() { return .None }
+    .Some(message.contains(stun.ATTR_USE_CANDIDATE))
+}
+
+/// When the browser has to be told to search again, if nothing is heard from the address in use before.
+fn Link.astray_at(l: Link) -> u64 {
+    if l.elsewhere_at <= l.route_heard { return std.u64.MAX }
+    std.num.max(l.route_heard + QUIET_BEFORE_RESTART_NS, if l.told_at == 0 { 0 } else { l.told_at + RESTART_EVERY_NS })
+}
+
+/// The path that the ICE package should take a packet to have come by.
+///
+/// The package stays with the address that it chose first, unless another has a higher priority. A browser whose router gives
+/// it another port, or whose TCP connection breaks, comes back from an address of the same priority: its checks would be
+/// answered, but everything else would go on to the old one for half a minute. So an address that the browser chose while the
+/// one in use is quiet gets a path of its own, above the others. The package still checks it before it uses it.
+fn Link.path_of(mut l: Link, from: std.sys.SocketAddr, packet: [u8], now: u64) -> u64 needs { blood_crypto.Native } {
+    let usual = link_for(from)
+    // In the middle of a search nothing is settled yet, though the old path still counts.
+    if l.agent.state() == .Checking { return usual }
+    let .Some(route) = l.agent.route() else { return usual }
+    if route.to == from { l.route_heard = now; return route.link }
+    if l.moved_to == .Some(from) { return LINK_TCP + l.moves }
+    if now < l.route_heard + QUIET_BEFORE_MOVE_NS { return usual }
+    let .Some(is_chosen) = l.choice_in(packet) else { return usual }
+    if !is_chosen || l.moves >= MAX_MOVES {
+        l.elsewhere_at = now
+        return usual
+    }
+    l.moves += 1
+    l.moved_to = .Some(from)
+    let path = LINK_TCP + l.moves
+    let is_tcp = usual == LINK_TCP
+    let ours = ice.Candidate.from_socket(.Host, if is_tcp { .Tcp } else { .Udp }, if is_tcp { .Some(.Passive) } else { .None }, std.sys.SocketAddr.unspecified(path.to_u16()))
+    ours.priority = MOVED_PRIORITY + l.moves.to_u32()
+    l.agent.apply(.AddLocal { candidate: move ours, link: path }, now) ?? ()
+    path
+}
+
+/// Takes a datagram that was sent to this connection.
+pub fn Link.receive(mut l: Link, from: std.sys.SocketAddr, move packet: Vec<u8>, now: u64, mut out: Vec<Sent>, mut heard: Vec<Heard>) needs { blood_crypto.Native } {
+    let path = l.path_of(from, packet, now)
+    l.agent.apply(.Packet { link: path, from, packet: move packet }, now) ?? ()
+    l.obey_agent(now, mut out)
+    l.drive(now, mut out, mut heard)
+}
+
+/// Does what's due.
+pub fn Link.tick(mut l: Link, now: u64, mut out: Vec<Sent>, mut heard: Vec<Heard>) needs { blood_crypto.Native } {
+    if (l.agent.next_deadline() ?? std.u64.MAX) <= now { l.agent.apply(.Timer, now) ?? () }
+    l.obey_agent(now, mut out)
+    for packet in move l.flight.again(now) { if l.agent.route() is .Some(route) { out.push(Sent { to: route.to, packet: move packet }) } }
+    l.connection.tick(now)
+    l.drive(now, mut out, mut heard)
+}
+
+/// The number of the section with this name.
+pub fn Link.section(l: Link, mid: str) -> Option<u64> {
+    l.connection.transceivers().find_index { t => !t.is_stopped() && t.mid() == .Some(mid.clone()) }
+}
+
+/// Whether a section carries sound, and not pictures.
+pub fn Link.is_sound(l: Link, transceiver: u64) -> bool { transceiver < l.connection.transceivers().len() && l.connection.transceivers()[transceiver].kind() == .Audio }
+
+/// The names of the sizes that a section receives, or one that's empty when it has a single size.
+pub fn Link.layers(l: Link, transceiver: u64) -> Vec<str> {
+    if transceiver >= l.connection.transceivers().len() { return [] }
+    [t.rid.clone() for t in l.connection.transceivers()[transceiver].receiver().tracks()]
+}
+
+/// How many media sections a description has, before it's read as one.
+pub fn sections_in(text: str) -> u64 {
+    let count: u64 = 0
+    for line in text.lines() { if line.starts_with("m=") { count += 1 } }
+    count
+}
+
+/// The name of the extension that a line is about, or nothing when it's about something else.
+fn extension_in(line: str) -> str {
+    if !line.starts_with("a=extmap:") { return "" }
+    let parts = line.trim().split(" ")
+    if parts.len() < 2 { "" } else { parts[1].clone() }
+}
+
+/// An answer without the extensions that its section of the offer hasn't got. An answer can't have those (RFC 8829, 5.3.1).
+/// The library writes the ones it knows from any section into all of them, and Firefox then refuses the whole answer.
+pub fn only_offered(answer: str, offer: str) -> str {
+    // Those before the first section count for each.
+    let offered: Vec<Vec<str>> = [[]]
+    for line in offer.lines() {
+        if line.starts_with("m=") { offered.push(offered[0].clone()) }
+        let name = extension_in(line)
+        let at = offered.len() - 1
+        if !name.is_empty() { offered[at].push(name) }
+    }
+    let kept: Vec<str> = []
+    let section: u64 = 0
+    for line in answer.lines() {
+        if line.starts_with("m=") { section += 1 }
+        let name = extension_in(line)
+        if !name.is_empty() && (section >= offered.len() || !offered[section].contains(name)) { continue }
+        kept.push(line.trim_end().clone())
+    }
+    kept.push("")
+    std.text.join(kept, "\r\n")
+}
+
+/// Takes a browser's offer, without answering it yet.
+pub fn Link.take_offer(mut l: Link, text: str, now: u64) needs { blood_crypto.Native } fails { Refused } {
+    let taken = try l.connection.set_remote_description(jsep.SessionDescription { kind: .Offer, sdp: text.clone() }, now)
+    if taken.is_err() { fail .Description }
+    // A section that was offered once is in every offer after that (RFC 8829, 5.2.2), and the library doesn't insist.
+    let sections = sections_in(text)
+    if sections == 0 || sections != l.connection.transceivers().len() { fail .Description }
+    l.offer = text.clone()
+}
+
+/// Makes a section that the browser receives in ready to carry a track. It stays ready when the track changes.
+pub fn Link.prepare(mut l: Link, transceiver: u64) needs { blood_crypto.Native } fails { Refused } {
+    if transceiver >= l.connection.transceivers().len() { fail .Description }
+    if !l.connection.transceivers()[transceiver].sender().encodings().is_empty() { return }
+    let codec = codec_of(l, transceiver) ?? fail .Description
+    let .Ok(random) = (try blood_crypto.random_bytes(webrtc_peer.TRACK_RANDOM_BYTES)) else { fail .Broken }
+    let info = media_pipeline.track.TrackInfo { id: "track-$transceiver", stream_id: "stream-$transceiver", codec }
+    if (try l.connection.add_layer(transceiver, info, random)).is_err() { fail .Broken }
+}
+
+/// Answers the offer that was taken.
+pub fn Link.answer(mut l: Link, now: u64, mut out: Vec<Sent>, mut heard: Vec<Heard>) -> str needs { blood_crypto.Native } fails { Refused } {
+    let .Ok(random) = (try blood_crypto.random_bytes(ice.RANDOM_BYTES)) else { fail .Broken }
+    let made = try l.connection.create_answer(random)
+    let .Ok(description) = made else { fail .Description }
+    if (try l.connection.set_local_description(description, now)).is_err() { fail .Description }
+    l.drive(now, mut out, mut heard)
+    let .Some(whole) = l.connection.local_description() else { fail .Broken }
+    only_offered(whole.sdp, l.offer)
+}
+
+/// What a prepared section sends as, once the browser has agreed to it.
+pub fn Link.lane(l: Link, transceiver: u64) -> Option<Lane> {
+    let found = try l.connection.binding(transceiver, 0)
+    let .Ok(b) = found else { return .None }
+    .Some(Lane { ssrc: b.ssrc, payload_type: b.format.payload_type })
+}
+
+/// Sends a packet of media that carries a lane's number already.
+pub fn Link.send(mut l: Link, number: u64, move packet: rtp.Packet, now: u64, mut out: Vec<Sent>, mut heard: Vec<Heard>) needs { blood_crypto.Native } {
+    let one = media_pipeline.track.PacketBuffer.new()
+    media_pipeline.track.TrackWriter.write_rtp(mut one, number, move packet, now) ?? ()
+    l.connection.write_packets(one, now) ?? ()
+    l.drive(now, mut out, mut heard)
+}
+
+/// Asks the browser for a whole picture.
+pub fn Link.want_picture(mut l: Link, transceiver: u64, layer: u64, now: u64, mut out: Vec<Sent>, mut heard: Vec<Heard>) needs { blood_crypto.Native } {
+    l.connection.request_key_frame(transceiver, layer, now) ?? ()
+    l.drive(now, mut out, mut heard)
+}
+
+/// Whether media can be sent. A browser that's been silent for a few seconds still gets it, as it may hear us.
+pub fn Link.is_ready(l: Link) -> bool { l.connection.state() == .Connected || l.connection.state() == .Disconnected }

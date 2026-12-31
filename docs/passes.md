@@ -53,10 +53,11 @@ func SignPass(claims map[string]any, secret string) (string, error) {
 ```js
 signPass({
   iss: "demo",                                   // your app's key
-  call: "kitchen",                               // any id you like, up to 128 characters
+  call: "kitchen",                               // up to 128 characters, without / or \
   sub: user.id,                                  // who they are, to your app
   name: user.name,                               // what the others see
   can: ["hear", "voice", "camera", "screen"],
+  iat: Math.floor(Date.now() / 1000),            // now, in whole seconds
   exp: Math.floor(Date.now() / 1000) + 300,      // five minutes to get in
 }, secret);
 ```
@@ -69,6 +70,10 @@ The [reference](api.md#the-pass) has every field and its limits.
   signed in to your app who may be in that call.
 - **Keep the secret on your server.** Whoever has it can join anything. Never put it in a page or a mobile app.
 - **Take `sub` from the session**, never from the request. Otherwise people can join as each other.
-- **Keep them short-lived**, a few minutes. A pass is for getting in; an expired one doesn't end a call.
+- **Keep them short-lived**, a few minutes. A pass is for getting in; an expired one doesn't end a call. Until then it can
+  be used again, by whoever has it.
+- **Make the secret long and random**, such as `openssl rand -hex 32`. Whoever has one pass can try secrets against it
+  at leisure.
 - **Don't put passes in addresses**, where logs and browser histories keep them.
-- **Changing the secret:** an app can have two for a while. Add the new one, sign with it, then take the old one out.
+- **Changing the secret:** an app can have two for a while. Add the new one, sign with it, then take the old one out. In Artery's settings, the new one is
+  `secret` and the old one is `oldSecret`.

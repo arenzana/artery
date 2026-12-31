@@ -1,0 +1,45 @@
+namespace artery.engine
+
+test "an address stands for a connection, and only those of 240.0.0.0/4 do" {
+    for n in [0u64, 1, 255, 256, 65_536, 0x0fff_ffff] { assert stream_of(stand_in(n)) == .Some(n) }
+    for text in ["127.0.0.1:9", "239.255.255.255:9", "[::1]:9", "[f000::1]:9"] { assert stream_of(std.sys.SocketAddr.parse(text)?) is .None }
+}
+
+test "packets come out whole, however the stream was cut" {
+    verify.property(seed: 21, trials: 3_000) { mut t =>
+        let sent: Vec<Vec<u8>> = [[t.pick(256).to_u8() for _ in 0..t.pick(40)] for _ in 0..t.pick(8)]
+        let tx = std.bytes.Bytes.new()
+        for packet in sent { if !add_packet(mut tx, packet) { return false } }
+        let rx = std.bytes.Bytes.new()
+        let got: Vec<Vec<u8>> = []
+        while !tx.is_empty() {
+            let wish = 1 + t.pick(9)
+            let n = if wish > tx.len() { tx.len() } else { wish }
+            rx.push_bytes(tx.view_of()[..n])
+            tx.consume(n)
+            while next_packet(mut rx) is .Ok(.Some(packet)) { got.push(packet) }
+        }
+        got == sent && rx.is_empty()
+    }
+}
+
+test "any bytes at all give packets, a wait or an error" {
+    verify.property(seed: 22, trials: 5_000) { mut t =>
+        let rx = std.bytes.Bytes.new()
+        for _ in 0..t.pick(60) { rx.push_bytes([(if t.pick(3) == 0 { 0 } else { t.pick(256) }).to_u8()]) }
+        let taken: u64 = 0
+        while next_packet(mut rx) is .Ok(.Some(_)) { taken += 1 }
+        taken <= 30
+    }
+}
+
+test "a length that no packet has is an error, and what a slow connection can't take is left out" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes([0x08, 0x01, 0])
+    assert next_packet(mut rx).is_err()
+    let tx = std.bytes.Bytes.new()
+    let big: Vec<u8> = [0u8 for _ in 0..2000]
+    let added: u64 = 0
+    for _ in 0..100 { if add_packet(mut tx, big) { added += 1 } }
+    assert added == MAX_WAITING / 2002 && tx.len() <= MAX_WAITING
+}

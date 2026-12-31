@@ -1,7 +1,5 @@
 # Guides
 
-> A design, not yet built, except for checking webhooks, which is your own code.
-
 ## Listeners who can't speak
 
 Sign their pass with `can: ["hear"]`. To give somebody the floor later, change it from your server while they're in the
@@ -19,12 +17,13 @@ stops.
 ## Put somebody out
 
 `DELETE` the same address. They can't come back with a pass they already have. They can with a new one, so your server
-has to stop signing them.
+has to stop signing them. It's by the second, so one signed in the same second as you put them out is refused too.
 
 ## Show who's in a call without joining it
 
 Keep your own list, from webhooks: add on `person.joined`, take away on `person.left`, empty it on `call.ended`. When
-your server starts, ask `GET /calls` once, since you may have missed some.
+your server starts, ask `GET /calls` once, since you may have missed some. Ask again now and then: if Artery restarts,
+the calls it cut off never send `call.ended`.
 
 Don't have every page ask Artery every few seconds. Your secret can't be in the page anyway.
 
@@ -61,7 +60,7 @@ again. Give `join` a way to get a new pass:
 
 ```js
 const freshPass = async () => (await fetch("/pass", { method: "POST" })).text();
-const call = await join(await freshPass(), { renew: freshPass });
+const call = await join(await freshPass(), { renew: freshPass, encryption: "transport" });
 ```
 
 If your server refuses, `renew` should throw. The call then ends for that person, which is right if they've been
@@ -72,6 +71,9 @@ removed since.
 - **Ask for the microphone when somebody presses Join**, not when the page loads. Browsers remember a refusal.
 - **Start with cameras off**, and let people see themselves before anyone else does.
 - **Show who's speaking** with the `speaking` event, on something more than a colour.
-- **Show the safety code**, and say what it's for: read it out, and if everyone has the same, nobody is listening in.
+- **Say that the server can hear**, for as long as calls aren't [encrypted end to end](encryption.md).
+- **Show names as text.** `textContent` does, and `innerHTML` lets anyone with a clever name into your page.
+- **Have a button for sound.** Browsers can refuse to play any until somebody presses something. The `silent` event says
+  so, and `call.play()` in the button's handler puts it right.
 - **Say when you're reconnecting.** `state` tells you. Silence with no reason makes people hang up.
 - **Turn things off on leaving.** `call.leave()` does, and the browser's recording light goes out.

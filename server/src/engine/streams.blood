@@ -1,0 +1,59 @@
+/// Media over TCP, for networks that block UDP (RFC 6544). The browser opens the connection and sends each packet after its
+/// length in two bytes (RFC 4571). To the calls it's like any other address, only that it's one we make up.
+namespace artery.engine
+
+/// The most connections at once, and how many of those may have said nothing that a call knows.
+const MAX_STREAMS: u64 = 1024
+const MAX_STRANGE: u64 = 64
+/// The most for one person.
+const MAX_EACH: u64 = 4
+/// How long a stranger has, and how long somebody may be silent. Browsers check their connection every few seconds.
+const NAMED_WITHIN_NS: u64 = 10_000_000_000
+const SILENT_NS: u64 = 40_000_000_000
+/// How much may wait for a slow connection. What doesn't fit is lost, since sound that's late is worth nothing.
+const MAX_WAITING: u64 = 65_536
+/// The first of the tokens for these, far above those of the WebSockets.
+const STREAMS: u64 = 0x4000_0000_0000_0000
+/// How many made-up addresses there are: 240.0.0.0/4, which no network has (RFC 1112).
+const MAX_NUMBER: u64 = 0x1000_0000
+
+struct Stream {
+    fd: i32
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    opened: u64
+    heard: u64
+    /// The number of the connection in a call that it's for, once it has said so.
+    whose: Option<u64> = .None
+    writable: bool = false
+}
+
+/// The address that stands for a connection.
+fn stand_in(number: u64) -> std.sys.SocketAddr { .V4 { ip: std.sys.Ipv4Addr.from_bits(0xf000_0000 + (number % MAX_NUMBER).to_u32()), port: 9 } }
+
+/// The connection that an address stands for.
+fn stream_of(address: std.sys.SocketAddr) -> Option<u64> {
+    let .V4 { ip, .. } = address else { return .None }
+    if ip.bits() < 0xf000_0000 { return .None }
+    .Some((ip.bits() - 0xf000_0000).to_u64())
+}
+
+/// Takes the next whole packet. None when more has to come, and an error when it's longer than any packet can be.
+fn next_packet(mut rx: std.bytes.Bytes) -> Result<Option<Vec<u8>>, u64> {
+    let bytes = rx.view_of()
+    if bytes.len() < 2 { return .Ok(.None) }
+    let size = bytes[0].to_u64() * 256 + bytes[1].to_u64()
+    if size > artery.media.MAX_DATAGRAM { return .Err(size) }
+    if bytes.len() < 2 + size { return .Ok(.None) }
+    let packet = bytes[2..2 + size].to_vec()
+    rx.consume(2 + size)
+    .Ok(.Some(packet))
+}
+
+/// Puts a packet behind what's waiting, unless that's too much already.
+fn add_packet(mut tx: std.bytes.Bytes, packet: [u8]) -> bool {
+    if packet.len() > 65_535 || tx.len() + 2 + packet.len() > MAX_WAITING { return false }
+    tx.push_u16_be(packet.len().to_u16())
+    tx.push_bytes(packet)
+    true
+}

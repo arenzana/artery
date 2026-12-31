@@ -1,0 +1,38 @@
+namespace artery.web
+
+test "rights are the only thing in a body, or it's refused" {
+    assert rights_in(b"{\"can\":[\"hear\",\"voice\"]}") == .Some(artery.passes.Rights { hear: true, voice: true, camera: false, screen: false })
+    assert rights_in(b"{\"can\":[]}") is .Some(_)
+    for bad in ["", "{}", "[]", "null", "{\"can\":null}", "{\"can\":\"hear\"}", "{\"can\":[\"fly\"]}", "{\"can\":[1]}", "{\"can\":[],\"x\":1}", "{\"can\":[]} x"] {
+        assert rights_in(std.bytes.of_str(bad)) is .None
+    }
+}
+
+test "any body at all is read or refused, and never a trap" {
+    let good = b"{\"can\":[\"hear\",\"voice\",\"camera\"]}"
+    verify.property(seed: 11, trials: 20_000) { mut t =>
+        let bytes: Vec<u8> = if t.pick(3) == 0 { [] } else { good.to_vec() }
+        if bytes.is_empty() { for _ in 0..t.pick(80) { bytes.push(t.pick(256).to_u8()) } }
+        else { for _ in 0..1 + t.pick(3) { let n = t.pick(bytes.len()); bytes[n] = t.pick(256).to_u8() } }
+        let _ = rights_in(bytes)
+        true
+    }
+}
+
+test "whoever a proxy asks for is told apart by the address it saw itself" {
+    assert origin_of(.None) == 0 && origin_of(.Some("")) == 0 && origin_of(.Some("unknown")) == 0
+    let one = origin_of(.Some("203.0.113.7"))
+    assert one != 0 && one != origin_of(.Some("203.0.113.8"))
+    assert one == origin_of(.Some("1.2.3.4, 203.0.113.7")) && one == origin_of(.Some("junk,203.0.113.7 "))
+    let six = origin_of(.Some("2001:db8:1:2::3"))
+    assert six != 0 && six == origin_of(.Some("2001:db8:1:2:ffff::9")) && six != origin_of(.Some("2001:db8:1:3::3"))
+}
+
+test "any list of addresses at all gives a number, and never a trap" {
+    verify.property(seed: 12, trials: 20_000) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(24) { text.push(["1", "255", ".", ":", "::", ",", " ", "f", "2001", "é", "[", "%"][t.pick(12)]) }
+        let _ = origin_of(.Some(text))
+        true
+    }
+}

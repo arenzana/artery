@@ -9,12 +9,13 @@
 
 ![A great tree whose red sap reaches seven treehouses, with someone talking in each](brand/treehouses.webp)
 
-> **Nothing works yet.** This repository holds the design and the logo.
+> **Early days.** Calls work between Chrome's, Safari's and Firefox's engines, with voices, cameras and screens. [End-to-end
+> encryption](docs/encryption.md) is designed and not built, so Artery could hear a call. Don't put it on the internet yet.
 
 Your app decides who may join a call. Artery does the rest: each person sends their voice, camera and screen once, and
 Artery passes them on to everybody else, in the size each one needs.
 
-Adding calls to an app should take three steps:
+Adding calls to an app takes three steps:
 
 1. **Run Artery**, and give it a key for your app.
 2. **On your server, sign a pass** for someone to join a call. It's an ordinary JWT, so it takes a few lines in any
@@ -24,12 +25,12 @@ Adding calls to an app should take three steps:
 ```js
 import { join } from "https://calls.example.com/artery.js";
 
-const call = await join(pass);
+const call = await join(pass, { encryption: "transport" });
 await call.voice.on();
 call.addEventListener("track", ({ detail }) => tiles.append(detail.element));
 ```
 
-That's the design. The [documentation](docs/README.md) has the rest, from [getting started](docs/getting-started.md) to
+The [documentation](docs/README.md) has the rest, from [getting started](docs/getting-started.md) to
 [hosting it](docs/hosting.md).
 
 ## What it's for
@@ -38,13 +39,13 @@ Group calls in a chat, a support line, a class, a watch party, voice in a game: 
 see each other. Calls are for small groups, up to about 25 people. It isn't for broadcasting to thousands, and it isn't
 a meeting product: it has no pages, accounts or calendar, since those are your app's.
 
-**Nobody in the middle can listen in, Artery included.** Calls are encrypted end to end between the people in them, with
-post-quantum keys, so that one recorded today can't be opened by a quantum computer later. See
-[encryption](docs/encryption.md).
+**Nobody in the middle is to be able to listen in, Artery included.** That's the plan: calls encrypted end to end, with
+post-quantum keys, so that one recorded today can't be opened by a quantum computer later. It isn't built, because we
+found no reviewed post-quantum code for browsers. See [encryption](docs/encryption.md).
 
 It passes media on without mixing or re-encoding it, so it needs little CPU.
 
-## What it will need
+## What it needs
 
 - **One container**, with no database.
 - **HTTPS** in front, for the API and the browser's connection.
@@ -60,19 +61,23 @@ It passes media on without mixing or re-encoding it, so it needs little CPU.
 
 ## The plan
 
-1. **A trial:** two browsers, voices only. It shows whether
-   [blood-webrtc](https://github.com/s4wave/blood-webrtc), a young port of Go's Pion, builds and holds up with the
-   official Blood release.
-2. **Calls:** passes, several people, joining, leaving and reconnecting, and `artery.js`.
-3. **End-to-end encryption**, post-quantum from the start, and safety codes.
-4. **Cameras and shared screens**, each sent in several sizes.
-5. **For your server:** the HTTP API, webhooks and metrics.
-6. **Ready for others:** limits, a review of the server and one of the encryption by a cryptographer, a container, and an example app in one page.
+| | |
+|---|---|
+| A trial of [blood-webrtc](https://github.com/s4wave/blood-webrtc), a young port of Go's Pion | [done](docs/TRIAL.md) |
+| Calls: passes, several people, joining, leaving and reconnecting, `artery.js` | built |
+| For your server: the HTTP API, webhooks and metrics | built |
+| Cameras and shared screens, each sent in two sizes | built |
+| End-to-end encryption, post-quantum from the start, and safety codes | designed, waiting for reviewed code |
+| Ready for others: a review of the server, one of the encryption by a cryptographer, a release | to do |
 
 [Blood Diamond](https://github.com/arenzana/blooddiamond), a team chat, will be the first app to use it. It's written
 in [Blood](https://blood-lang.org).
 
+## Working on it
+
+`./test.sh` runs the fast tests, and `./test.sh all` the slow ones too. `AGENTS.md` has what you need for them.
+
 ## Security
 
-Artery isn't ready to be put on a network, and its encryption is a design that nobody has reviewed. What that will hide,
-and what it won't, is in [docs/encryption.md](docs/encryption.md).
+Artery isn't ready for the internet. What it's built on, what nobody has audited, and its known weaknesses are in
+[docs/SECURITY.md](docs/SECURITY.md).

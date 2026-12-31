@@ -1,0 +1,140 @@
+/// The settings, from the environment and the file of apps. Anything wrong stops the server at its start, in words.
+namespace artery.config
+
+pub struct Config {
+    pub port: u16
+    pub metrics_port: u16
+    pub media_port: u16
+    /// Where browsers reach the media port.
+    pub addresses: Vec<std.sys.SocketAddr>
+    /// The port for media over TCP, if there is one, and where browsers reach it.
+    pub tcp_port: Option<u16>
+    pub tcp: Vec<std.sys.SocketAddr>
+    pub apps: Vec<artery.passes.App>
+    /// The browser's half, which is served as it is.
+    pub client_file: str
+}
+
+@derive(Eq, Show)
+pub struct Bad { pub message: str }
+
+fn port_of(name: str, usual: u16) -> u16 needs { std.sys.Env } fails { Bad } {
+    let text = (std.sys.Env.var(name) ?? "").trim()
+    if text.is_empty() { return usual }
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow => 0 }
+    if n == 0 || n > 65535 { fail Bad { message: "$name must be a number from 1 to 65535" } }
+    n.to_u16()
+}
+
+/// Whether browsers could reach an address from another machine or their own. Those that only mean something on one cable, and
+/// IPv4 dressed up as IPv6, couldn't be answered.
+fn is_reachable(address: std.sys.SocketAddr) -> bool {
+    let bare = address.with_port(1)
+    if bare == std.sys.SocketAddr.unspecified(1) || bare == std.sys.SocketAddr.unspecified_v6(1) { return false }
+    // The last sixteenth of IPv4 belongs to nobody, and stands for connections over TCP here.
+    if address is .V4 { ip, .. } { return ip.bits() < 0xf000_0000 }
+    let .V6 { ip, scope_id, .. } = address else { return false }
+    let b = ip.octets()
+    let is_mapped = b[..10].all({ x => x == 0 }) && b[10] == 0xff && b[11] == 0xff
+    scope_id == 0 && !is_mapped && !(b[0] == 0xfe && b[1] & 0xc0 == 0x80) && b[0] != 0xff
+}
+
+/// Reads `MEDIA_ADDRESSES`: addresses with commas between them, each with a port of its own when a router or a container
+/// gives the media port another number outside. With one, IPv6 has brackets.
+pub fn addresses_of(text: str, port: u16) -> Vec<std.sys.SocketAddr> fails { Bad } {
+    let found: Vec<std.sys.SocketAddr> = []
+    for part in text.split(",") {
+        let part = part.trim()
+        if part.is_empty() { continue }
+        let whole = if part.starts_with("[") || (part.contains(":") && part.split(":").len() == 2) { try std.sys.SocketAddr.parse(part) } else { try std.sys.SocketAddr.parse_ip(part, port) }
+        let .Ok(address) = whole else { fail Bad { message: "MEDIA_ADDRESSES must be IP addresses with commas between them, and `$part` isn't one" } }
+        if address.port() == 0 { fail Bad { message: "MEDIA_ADDRESSES has an address with port 0" } }
+        if !is_reachable(address) { fail Bad { message: "MEDIA_ADDRESSES must be addresses that browsers can reach, and `$part` isn't one" } }
+        if !found.contains(address) { found.push(address) }
+    }
+    if found.is_empty() { fail Bad { message: "MEDIA_ADDRESSES isn't set: it's the addresses where browsers can reach the media port" } }
+    if found.len() > 8 { fail Bad { message: "MEDIA_ADDRESSES has more than 8 addresses" } }
+    found
+}
+
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Bad } {
+    let file = (std.sys.Env.var("APPS_FILE") ?? "").trim()
+    if file.is_empty() { fail Bad { message: "APPS_FILE isn't set: it's the JSON file of the apps" } }
+    let text = std.sys.Fs.read_text(file) catch { _ => fail Bad { message: "APPS_FILE names a file that can't be read" } }
+    let media_port = port_of("MEDIA_PORT", 7882)?
+    let addresses = addresses_of(std.sys.Env.var("MEDIA_ADDRESSES") ?? "", media_port)?
+    let wish = (std.sys.Env.var("MEDIA_TCP_PORT") ?? "").trim().clone()
+    let tcp_port: Option<u16> = if wish == "off" { .None } else { .Some(port_of("MEDIA_TCP_PORT", media_port)?) }
+    // An address's own port is the one outside, which without a wish is the same for both.
+    let tcp = if tcp_port is .Some(port) { [if wish.is_empty() { a } else { a.with_port(port) } for a in addresses] } else { [] }
+    Config {
+        port: port_of("PORT", 7880)?
+        metrics_port: port_of("METRICS_PORT", 7881)?
+        media_port
+        addresses, tcp_port, tcp
+        apps: read_apps(text)?
+        client_file: std.sys.Env.var("CLIENT_FILE") ?? "/app/artery.js"
+    }
+}
+
+fn text_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(found) { found.as_str() } else { .None } }
+
+/// The only fields an app or its webhook has. A mistyped one would otherwise go unnoticed.
+fn check_fields(v: std.json.Value, known: [str], what: str) fails { Bad } {
+    let .Object { keys, .. } = v else { fail Bad { message: "$what isn't an object" } }
+    for i in 0..keys.len() { if !known.any({ k => k == keys[i] }) { fail Bad { message: "$what has a field that isn't known: `${keys[i]}`" } } }
+}
+
+/// Reads the file of apps.
+pub fn read_apps(text: str) -> Vec<artery.passes.App> fails { Bad } {
+    let .Ok(file) = (try std.json.Value.parse(text)) else { fail Bad { message: "APPS_FILE isn't JSON" } }
+    check_fields(file, ["apps"], "APPS_FILE")?
+    let count = if file.get_view("apps") is .Some(list) && list.is_array() { list.len() } else { fail Bad { message: "APPS_FILE has no list of `apps`" } }
+    let apps: Vec<artery.passes.App> = []
+    for i in 0..count {
+        let .Some(list) = file.get_view("apps") else { break }
+        let .Some(v) = list.at_view(i) else { break }
+        let app = read_app(v)?
+        if apps.any({ a => a.key == app.key }) { fail Bad { message: "Two apps have the key `${app.key}`" } }
+        apps.push(move app)
+    }
+    if apps.is_empty() { fail Bad { message: "APPS_FILE has no apps" } }
+    apps
+}
+
+fn read_app(v: std.json.Value) -> artery.passes.App fails { Bad } {
+    check_fields(v, ["key", "secret", "oldSecret", "webhook", "maxPeople", "maxCalls"], "An app in APPS_FILE")?
+    let key = text_in(v, "key") ?? ""
+    let is_key = !key.is_empty() && key.len() <= 64 && std.bytes.of_str(key).view_of().all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' })
+    if !is_key { fail Bad { message: "An app's `key` must be up to 64 letters, digits, dashes and underscores" } }
+    let secret = text_in(v, "secret") ?? ""
+    if secret.len() < artery.passes.MIN_SECRET { fail Bad { message: "The `secret` of `$key` must have at least 32 characters" } }
+    let old: Option<std.Redacted<str>> = .None
+    if v.get_view("oldSecret") is .Some(_) {
+        let text = text_in(v, "oldSecret") ?? ""
+        if text.len() < artery.passes.MIN_SECRET { fail Bad { message: "The `oldSecret` of `$key` must have at least 32 characters" } }
+        old = .Some(std.Redacted.new(text))
+    }
+    let webhook: Option<artery.passes.Webhook> = if v.get_view("webhook") is .Some(w) { .Some(read_webhook(w, key)?) } else { .None }
+    artery.passes.App { key: key.clone(), secret: std.Redacted.new(secret), old_secret: old, webhook, max_people: count_in(v, "maxPeople", 25, 100, key)?, max_calls: count_in(v, "maxCalls", 50, 10_000, key)? }
+}
+
+fn count_in(v: std.json.Value, name: str, usual: u64, most: u64, key: str) -> u64 fails { Bad } {
+    let .Some(given) = v.get_view(name) else { return usual }
+    let n = given.as_u64() ?? 0
+    if n == 0 || n > most { fail Bad { message: "The `$name` of `$key` must be a number from 1 to $most" } }
+    n
+}
+
+fn read_webhook(v: std.json.Value, key: str) -> artery.passes.Webhook fails { Bad } {
+    check_fields(v, ["url", "secret"], "The webhook of `$key`")?
+    let url = text_in(v, "url") ?? ""
+    let .Ok(parsed) = (try std.url.parse(url)) else { fail Bad { message: "The webhook of `$key` has no usable `url`" } }
+    let is_near = parsed.host == "localhost" || parsed.host == "127.0.0.1"
+    if parsed.scheme != "https" && !(parsed.scheme == "http" && is_near) { fail Bad { message: "The webhook of `$key` must have an https address" } }
+    let secret = text_in(v, "secret") ?? ""
+    let coded: str = if secret.starts_with("whsec_") { secret["whsec_".len()..].clone() } else { "" }
+    let .Ok(bytes) = (try std.enc.base64_decode_vec(std.bytes.of_str(coded), .Standard)) else { fail Bad { message: "The webhook `secret` of `$key` must be whsec_ and then base64" } }
+    if bytes.len() < 24 || bytes.len() > 64 { fail Bad { message: "The webhook `secret` of `$key` must be whsec_ and then 24 to 64 bytes in base64" } }
+    artery.passes.Webhook { url, key: std.Redacted.new(bytes) }
+}

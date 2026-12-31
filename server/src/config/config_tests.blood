@@ -1,0 +1,43 @@
+/// The settings, and each mistake in them.
+namespace artery.config
+
+const SECRET: str = "0123456789abcdef0123456789abcdef"
+
+fn why(text: str) -> str { match try read_apps(text) { .Ok(_) => "good", .Err(bad) => bad.message } }
+fn of_app(fields: str) -> str { why("{\"apps\":[{\"key\":\"demo\",\"secret\":\"$SECRET\"$fields}]}") }
+
+test "reads the apps, with their usual limits" {
+    let apps = read_apps("{\"apps\":[{\"key\":\"demo\",\"secret\":\"$SECRET\"},{\"key\":\"b_2-C\",\"secret\":\"$SECRET\",\"oldSecret\":\"${SECRET}x\",\"maxPeople\":3,\"maxCalls\":1,\"webhook\":{\"url\":\"https://a.example/x\",\"secret\":\"whsec_MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIz\"}}]}")?
+    assert apps.len() == 2 && apps[0].key == "demo" && apps[0].max_people == 25 && apps[0].max_calls == 50 && apps[0].old_secret is .None && apps[0].webhook is .None
+    assert apps[1].max_people == 3 && apps[1].max_calls == 1 && apps[1].old_secret is .Some(_)
+    if apps[1].webhook is .Some(w) { assert w.url == "https://a.example/x" && w.key.expose().len() == 24 } else { assert false }
+}
+
+test "says what's wrong with the rest" {
+    for text in ["", "[]", "{}", "{\"apps\":{}}", "{\"apps\":[]}", "{\"apps\":[7]}", "{\"apps\":[{}]}", "{\"apps\":[{\"key\":\"a b\",\"secret\":\"$SECRET\"}]}", "{\"apps\":[{\"key\":\"a\",\"secret\":\"short\"}]}", "{\"apps\":[],\"more\":1}"] { assert why(text) != "good" }
+    assert why("{\"apps\":[{\"key\":\"a\",\"secret\":\"$SECRET\"},{\"key\":\"a\",\"secret\":\"$SECRET\"}]}").contains("Two apps")
+    assert of_app(",\"maxpeople\":3").contains("`maxpeople`")
+    for fields in [",\"maxPeople\":0", ",\"maxPeople\":101", ",\"maxPeople\":\"3\"", ",\"maxCalls\":-1", ",\"oldSecret\":\"short\"", ",\"oldSecret\":null", ",\"webhook\":{}", ",\"webhook\":{\"url\":\"http://a.example\",\"secret\":\"whsec_MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIz\"}", ",\"webhook\":{\"url\":\"https://a.example\",\"secret\":\"MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIz\"}", ",\"webhook\":{\"url\":\"https://a.example\",\"secret\":\"whsec_MDEy\"}"] { assert of_app(fields) != "good" }
+    assert !of_app(",\"oldSecret\":\"short\"").contains(SECRET)
+}
+
+test "addresses are ones that browsers can reach" {
+    assert addresses_of("127.0.0.1, 100.64.0.7:9000,127.0.0.1", 7882)? == [std.sys.SocketAddr.parse("127.0.0.1:7882")?, std.sys.SocketAddr.parse("100.64.0.7:9000")?]
+    for text in ["", " , ", "calls.example.com", "0.0.0.0", "0.0.0.0:7", "240.0.0.1", "255.255.255.255", "10.0.0.1:0", "10.0.0.1:99999", "1.2.3", "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4,10.0.0.5,10.0.0.6,10.0.0.7,10.0.0.8,10.0.0.9"] { assert (try addresses_of(text, 7882)).is_err() }
+}
+
+test "IPv6 addresses are taken, but for those that only mean something nearby" {
+    assert addresses_of("::1, [2001:db8::1]:9000, 10.0.0.1", 7882)? == [std.sys.SocketAddr.parse("[::1]:7882")?, std.sys.SocketAddr.parse("[2001:db8::1]:9000")?, std.sys.SocketAddr.parse("10.0.0.1:7882")?]
+    for text in ["::", "[::]:7", "fe80::1", "fe80::1%4", "[fe80::1]:7", "::ffff:10.0.0.1", "ff02::1", "2001:db8::1:", "[2001:db8::1", "[2001:db8::1]", "[2001:db8::1]:0"] { assert (try addresses_of(text, 7882)).is_err() }
+}
+
+test "any file at all is read or refused, and never a trap" {
+    let pieces: [str] = ["{", "}", "[", "]", ",", ":", "\"apps\":", "\"key\":\"a\"", "\"secret\":\"$SECRET\"", "\"webhook\":", "\"url\":\"https://a\"", "\"maxPeople\":", "1", "null", "\"whsec_\"", "\""]
+    verify.property(seed: 5, trials: 10_000) { mut t =>
+        let text = if t.pick(2) == 0 { "{\"apps\":[{" } else { "" }
+        for _ in 0..t.pick(18) { text.push(if t.pick(9) == 0 { t.utf8(8) } else { pieces[t.pick(pieces.len())].clone() }) }
+        let _ = why(text)
+        let _ = try addresses_of(t.utf8(40), 1)
+        true
+    }
+}

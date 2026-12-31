@@ -1,0 +1,24 @@
+/// What webhooks say, how they're signed, and when they're tried again.
+namespace artery.post
+
+test "a webhook is signed as Standard Webhooks says" {
+    provide { blood_crypto.Native } {
+        // The example of the specification's own libraries.
+        let key = std.enc.base64_decode_vec(b"MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", .Standard)?
+        assert sign(key, "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330, "{\"test\": 2432232314}")? == "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    }
+}
+
+test "the body is JSON whatever people and calls are called" {
+    let h = artery.engine.Happened { app: 0, what: "track.began", call: "a\"\\🦤", began: 1_800_000_000_000, at: 1_800_000_001_500, count: 3, person: .Some("</x>\""), track: .Some("voice") }
+    let v = std.json.Value.parse(body_of(h))?
+    assert v.get("type")?.as_str() == .Some("track.began") && v.get("data")?.get("call")?.as_str() == .Some("a\"\\🦤") && v.get("data")?.get("person")?.as_str() == .Some("</x>\"")
+    assert v.get("data")?.get("count")?.as_u64() == .Some(3) && (v.get("timestamp")?.as_str() ?? "").starts_with("2027-01-15T08:00:01")
+}
+
+test "it's tried for about an hour, and then no more" {
+    let failures: u64 = 1
+    let at: u64 = 0
+    while next_try(failures, at) is .Some(next) { assert next > at; at = next; failures += 1 }
+    assert failures == 9 && at / SECOND_NS >= 3500 && at / SECOND_NS <= 3700 && next_try(0, 0) is .None
+}

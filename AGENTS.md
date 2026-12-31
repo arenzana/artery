@@ -3,14 +3,27 @@
 A call service that any app can use. Each person in a call sends their voice, camera and screen here once, and it
 passes them on to the others.
 
-Nothing is built yet. Read `README.md` for the plan, and `docs/` for the design, `docs/api.md` above all.
+Calls, the HTTP API, webhooks and pictures in two sizes are built. End-to-end encryption isn't. Read `docs/api.md` above
+all, `docs/PROTOCOL.md` for what goes over the WebSocket, and `docs/SECURITY.md` for what it stands on.
+
+## Where things are
+
+| Path | What it is |
+|---|---|
+| `server/src/main.blood` | The threads, and what each has |
+| `server/src/passes/`, `protocol/`, `config/` | Reading what comes from outside. No state |
+| `server/src/media/` | One browser's connection. The only place that touches the WebRTC library, but for `engine/` rewriting packets |
+| `server/src/engine/` | The calls. `core.blood` has the rules and no sockets, so its tests run whole calls in memory. One thread owns it |
+| `server/src/web/`, `post/` | The HTTP API, and webhooks |
+| `client/` | `artery.js`, in TypeScript |
+| `test/` | Tests with real browsers, bad networks, hostile input and load |
 
 ## Decisions already made
 
 Don't undo these without asking the owner.
 
 - **It's in Blood**, 0.0.28, not Go or Rust. The browser's client is TypeScript that apps add
-  with one import; the only code of others in it is its reviewed post-quantum cryptography.
+  with one import. The only code of others that may ever be in it is reviewed post-quantum cryptography. Now there's none.
 - **It belongs to no app.** Blood Diamond is its first user, and nothing here may know about it: no names, ideas or
   shortcuts of its own. What it needs, any app has to be able to use.
 - **Easy to add to an app.** A signed pass and one import are enough for a call. Whatever makes that harder needs a very
@@ -18,7 +31,8 @@ Don't undo these without asking the owner.
 - **Your app decides, Artery connects.** No accounts, no pages, no invitations.
 - **Calls are encrypted end to end, with post-quantum keys**, unless the app turns it off in the browser. Nothing may
   need Artery to read media: no server-side speaking detection, no captions, no recording. It never falls back
-  quietly. The protocol follows published standards, and isn't ours to improvise.
+  quietly. The protocol follows published standards, and isn't ours to improvise. Until it's built, `join` refuses unless
+  the app says `encryption: "transport"`.
 - **It only forwards.** No mixing, no re-encoding, no recording.
 - **It keeps nothing on disk**, and its logs don't say who was in a call.
 - **It stays small:** one process, one container, no database.
@@ -27,7 +41,15 @@ Don't undo these without asking the owner.
 
 Models know little Blood. Before writing any, read `skills/blood/SKILL.md` and its `references/` in
 [Blood's repository](https://github.com/anomalyco/blood) at tag `v0.0.28`. `blood check`, `blood test` and `blood lint`
-all pass before a piece is done.
+all pass before a piece is done, and so does `./test.sh all`:
+
+```sh
+./test.sh        # the fast ones, about a minute
+./test.sh all    # and real browsers, bad networks, hostile input, load and the container
+./test.sh soak   # people coming and going for 12 minutes
+```
+
+They need Blood, Node 24, Go, OpenSSL 3, and Playwright's Chromium, WebKit and Firefox.
 
 - **A trap ends the whole server**, and every call with it. Packets come from outside: never index them without
   checking, and give every parser a property test over random bytes.
