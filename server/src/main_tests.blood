@@ -1,0 +1,37 @@
+namespace artery
+
+/// Whether a descriptor is still open.
+fn is_open(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let found = try std.sys.Net.set_nonblocking(f, true)
+    let _ = std.os.into_raw(move f)
+    found.is_ok()
+}
+
+test "more new connections than the engine keeps up with are closed, and what the app asks still gets through" {
+    provide { std.sys.Host } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let waker = poll.waker(std.sys.Token { raw: engine.WAKE })?
+        defer waker.release()
+        let q = Queues.open()
+        defer q.release()
+        let (arrivals, orders) = (q.arrivals.sink(), q.orders.sink())
+        defer arrivals.release()
+        defer orders.release()
+        let fds: Vec<i32> = []
+        provide { Engine.Live(arrivals, orders, q.answers, waker) } {
+            // Nobody takes them over, as when the engine has too much to do.
+            for _ in 0..engine.MAX_WAITING_TO_JOIN + 40 {
+                let f = std.sys.Net.socket(.V4, .Datagram)?
+                let fd = std.os.into_raw(move f)
+                web.Engine.join(fd, [1, 2, 3], 7)
+                // A number that was closed is given out again, so those are looked at one by one.
+                if is_open(fd) { fds.push(fd) }
+            }
+        }
+        assert fds.len() == engine.MAX_WAITING_TO_JOIN
+        assert q.orders.try_send(.Stop).is_ok()
+        for fd in fds { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+    }
+}

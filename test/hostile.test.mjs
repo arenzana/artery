@@ -281,6 +281,67 @@ test("a crowd of silent TCP connections to the media port makes room for new one
   assert.ok(all, "some were still open after sixteen seconds");
 });
 
+/** Somebody who joined, and their connection for media over TCP, which Artery knows is theirs. */
+async function withLine(t, call, person) {
+  const it = await joinBare(artery, pass(call, person));
+  const sdp = ["v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0", "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=rtcp:9 IN IP4 0.0.0.0", "a=ice-ufrag:abcd", "a=ice-pwd:abcdefghijklmnopqrstuvwx", `a=fingerprint:sha-256 ${Array(32).fill("AB").join(":")}`, "a=setup:actpass", "a=mid:0", "a=recvonly", "a=rtcp-mux", "a=rtpmap:111 opus/48000/2", ""].join("\r\n");
+  it.say({ type: "offer", id: 1, sdp, sends: [], wants: [{ mid: "0", track: "" }] });
+  const answer = await it.next(["answer", "error"]);
+  const [, name] = answer.sdp.match(/a=ice-ufrag:(\S+)/);
+  // The user name of a check says whom it's for.
+  const user = Buffer.from(`${name}:abcd`);
+  const padded = Buffer.concat([user, Buffer.alloc(-user.length & 3)]);
+  const head = Buffer.from([0, 1, 0, padded.length + 4, 0x21, 0x12, 0xa4, 0x42]);
+  const open = () => {
+    const made = mediaLine(framed(Buffer.concat([head, randomBytes(12), Buffer.from([0, 6, 0, user.length]), padded])));
+    t.after(() => made.line.destroy());
+    return made;
+  };
+  const line = open();
+  await sleep(300);
+  return { it, line, open };
+}
+
+test("a TCP connection for media ends when the person it was for has left, whatever still comes through it", async (t) => {
+  for (const how of ["leaves", "is put out"]) {
+    const { it, line } = await withLine(t, "lines", "eve");
+    // It's known by now, and isn't closed as a stranger's.
+    const busy = setInterval(() => line.line.write(Buffer.from([0, 0, 0, 1, 0x80])), 50);
+    assert.equal(await Promise.race([line.closed, sleep(11_000)]), undefined);
+    if (how === "leaves") it.close();
+    else assert.equal((await artery.api("DELETE", "/calls/lines")).status, 204);
+    const isClosed = await Promise.race([line.closed, sleep(2000)]);
+    clearInterval(busy);
+    assert.equal(isClosed, true, how);
+  }
+  await isWell();
+});
+
+test("a flood of tiny packets over TCP holds nobody up", async (t) => {
+  const { it, line, open } = await withLine(t, "flood", "eve");
+  const lines = [line, open(), open(), open()];
+  const tiny = Buffer.concat(Array.from({ length: 20_000 }, () => Buffer.from([0, 1, 0x80])));
+  let isOver = false;
+  t.after(() => (isOver = true));
+  const floods = lines.map(async ({ line }) => { while (!isOver) await new Promise((done) => line.write(tiny, done)); });
+  const waits = [];
+  for (let i = 0; i < 40; i++) {
+    const began = performance.now();
+    maya.say({ type: "ping" });
+    await maya.next("pong", 5000);
+    waits.push(performance.now() - began);
+    await sleep(25);
+  }
+  isOver = true;
+  for (const { line } of lines) line.destroy();
+  await Promise.all(floods);
+  waits.sort((a, b) => a - b);
+  console.log(`    the others waited ${waits[20].toFixed(1)} ms at the median, and ${waits.at(-1).toFixed(1)} at most`);
+  assert.ok(waits[20] < 20, `${waits[20]} ms`);
+  it.close();
+  await isWell();
+});
+
 test("somebody in the call who encrypts nonsense as it should be disturbs nobody", async () => {
   const folder = new URL("./load", import.meta.url);
   // Never waiting for these in a way that stops this process: the people here have to answer Artery's pings meanwhile.
