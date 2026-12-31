@@ -67,9 +67,9 @@ fn run_engine(setup: engine.Setup, ports: engine.Ports, q: Queues, wakers: std.s
 }
 
 /// Answers the counts on a port of their own. What stops it is on `handles` first, or nothing when it can't run.
-fn serve_metrics(port: u16, limits: http.Config, handles: std.sync.Channel<http.ServerHandle>) needs { web.Engine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let bound = try http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port, config: limits, drain_ms: DRAIN_MS })
-    let .Ok((srv, handle)) = move bound else { std.sys.Stdio.eprintln("port $port can't be listened on"); handles.close(); return }
+fn serve_metrics(place: std.sys.Ipv4Addr, port: u16, limits: http.Config, handles: std.sync.Channel<http.ServerHandle>) needs { web.Engine, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let bound = try http.BoundServer.bind(http.ServerConfig { addr: place.bits(), port, config: limits, drain_ms: DRAIN_MS })
+    let .Ok((srv, handle)) = move bound else { std.sys.Stdio.eprintln("port $port can't be listened on at ${place.text()}"); handles.close(); return }
     if handles.try_send(move handle) is .Err(.Closed { item }) | .Err(.Full { item }) { (move item).release() }
     provide { http.WorkerLane.None, web.Exchange.Metrics, http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
         try { (move srv).run()? } catch { _ => std.sys.Stdio.eprintln("the metrics port failed") }
@@ -83,13 +83,13 @@ fn serve(c: config.Config, here: web.Here, signals: std.sys.SignalWatcher) -> bo
     defer workers.release()
     let handles = std.sync.Channel.new<http.ServerHandle>(1)
     defer handles.close_drain({ move h => h.release() })
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: c.port, config: limits, drain_ms: DRAIN_MS })?
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: c.listen_on.bits(), port: c.port, config: limits, drain_ms: DRAIN_MS })?
     defer handle.release()
     let served = false
     provide { web.WorkerHandler.Server, http.SseHub.None } {
         scope {
             let working = fork { workers.run() }
-            let counting = fork { serve_metrics(c.metrics_port, limits, handles) }
+            let counting = fork { serve_metrics(c.metrics_on, c.metrics_port, limits, handles) }
             let heard: Option<http.ServerHandle> = try handles.recv()
             if move heard is .Some(metrics) {
                 provide { http.WorkerLane.FromPool(workers), web.Exchange.Server(here), http.Ticker.None, http.PipeLane.None } {
@@ -108,7 +108,7 @@ fn serve(c: config.Config, here: web.Here, signals: std.sys.SignalWatcher) -> bo
 }
 
 fn serve_or_say(c: config.Config, here: web.Here, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Host, std.tasks.Tasks, web.Engine } {
-    serve(c, here, signals) catch { _ => { std.sys.Stdio.eprintln("port ${c.port} can't be listened on"); false } }
+    serve(c, here, signals) catch { _ => { std.sys.Stdio.eprintln("port ${c.port} can't be listened on at ${c.listen_on.text()}"); false } }
 }
 
 fn quiet(move signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {

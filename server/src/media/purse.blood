@@ -1,0 +1,19 @@
+/// A budget that fills up again as time passes.
+namespace artery.media
+
+/// When all that was spent will have been earned.
+@derive(Copy, Eq, Show)
+pub struct Purse { pub until: u64 = 0 }
+
+/// Whether there's this much. `depth` is the most that can be spent at once, and all of it in nanoseconds of earning.
+pub fn Purse.has(p: Purse, cost: u64, depth: u64, now: u64) -> bool { std.num.max(p.until, now) + cost <= now + depth }
+
+/// Spends this much, even if it has to be earned first.
+pub fn Purse.owes(mut p: Purse, cost: u64, now: u64) { p.until = std.num.max(p.until, now) + cost }
+
+/// Spends this much, or nothing and false when that's more than there is.
+pub fn Purse.pays(mut p: Purse, cost: u64, depth: u64, now: u64) -> bool {
+    if !p.has(cost, depth, now) { return false }
+    p.owes(cost, now)
+    true
+}

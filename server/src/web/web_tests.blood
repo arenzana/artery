@@ -20,7 +20,7 @@ test "any body at all is read or refused, and never a trap" {
 }
 
 test "whoever a proxy asks for is told apart by the address it saw itself" {
-    assert origin_of(.None) == 0 && origin_of(.Some("")) == 0 && origin_of(.Some("unknown")) == 0
+    assert origin_of(.None) == 0
     let one = origin_of(.Some("203.0.113.7"))
     assert one != 0 && one != origin_of(.Some("203.0.113.8"))
     assert one == origin_of(.Some("1.2.3.4, 203.0.113.7")) && one == origin_of(.Some("junk,203.0.113.7 "))
@@ -28,11 +28,18 @@ test "whoever a proxy asks for is told apart by the address it saw itself" {
     assert six != 0 && six == origin_of(.Some("2001:db8:1:2:ffff::9")) && six != origin_of(.Some("2001:db8:1:3::3"))
 }
 
+test "however a proxy writes an address, it's the same one, and those that can't be read share a number" {
+    for text in ["::ffff:203.0.113.7", "::FFFF:203.0.113.7", "::ffff:cb00:7107", "203.0.113.7:1234", "[::ffff:203.0.113.7]:1234", "[203.0.113.7]", "8.8.8.8, 203.0.113.7:9"] { assert origin_of(.Some(text.clone())) == origin_of(.Some("203.0.113.7")) }
+    for text in ["[2001:db8:1:2::3]", "[2001:db8:1:2::3]:443", "2001:db8:1:2:9::"] { assert origin_of(.Some(text.clone())) == origin_of(.Some("2001:db8:1:2::3")) }
+    let shared = origin_of(.Some("unknown"))
+    assert shared != 0
+    for text in ["", " ", "203.0.113", "[", "[]", "[2001:db8::1", "_hidden", "::1", "1.2.3.4, "] { assert origin_of(.Some(text.clone())) == shared }
+}
+
 test "any list of addresses at all gives a number, and never a trap" {
     verify.property(seed: 12, trials: 20_000) { mut t =>
         let text = ""
-        for _ in 0..t.pick(24) { text.push(["1", "255", ".", ":", "::", ",", " ", "f", "2001", "é", "[", "%"][t.pick(12)]) }
-        let _ = origin_of(.Some(text))
-        true
+        for _ in 0..t.pick(24) { text.push(["1", "255", ".", ":", "::", ",", " ", "f", "2001", "é", "[", "]", "%"][t.pick(13)]) }
+        origin_of(.Some(text)) != 0
     }
 }

@@ -1,0 +1,53 @@
+/// What's read from a WebSocket before and after its pass, and what counts as being busy.
+namespace artery.engine
+
+/// A frame as browsers send them, masked with zeros, which change nothing.
+fn frame(opcode: u8, is_last: bool, size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([(if is_last { 0x80u8 } else { 0u8 }) | opcode])
+    if size < 126 { out.push_bytes([0x80 | size.to_u8()]) } else if size < 65_536 { out.push_bytes([0xfe]); out.push_u16_be(size.to_u16()) } else { out.push_bytes([0xff]); out.push_u64_be(size) }
+    out.push_bytes([0, 0, 0, 0])
+    for _ in 0..size { out.push_bytes(b"a") }
+    out.into_vec()
+}
+
+/// What comes of these bytes: how many texts, whether it's being closed, and how much is kept.
+fn after(is_in: bool, bytes: [u8]) -> (u64, bool, u64) {
+    let p = Peer { fd: -1, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), heard: 0, is_in }
+    p.rx.push_bytes(bytes)
+    let said: Vec<str> = []
+    let _ = take(mut p, mut said, 0)
+    (said.len(), p.closing is .Some(_), p.rx.len() + (if p.parts is .Some(parts) { parts.len() } else { 0 }))
+}
+
+test "a stranger has one message of 16 KiB, whole, and a member has all of theirs" {
+    assert after(false, frame(1, true, MAX_FIRST)) == (1, false, 0)
+    assert after(false, frame(1, true, MAX_FIRST + 1)) == (0, true, 0)
+    // Its length is enough to refuse it by, before the rest has come.
+    assert after(false, frame(1, true, 200_000)[..100]) == (0, true, 0)
+    assert after(false, frame(1, false, 10)) == (0, true, 0)
+    assert after(true, frame(1, true, 200_000)) == (1, false, 0)
+    assert after(true, frame(1, false, 200_000)) == (0, false, 200_000)
+    // What follows the first message waits until that one has been looked at.
+    let two = frame(1, true, 5)
+    for b in frame(1, true, 6) { two.push(b) }
+    assert after(false, two) == (1, false, 12) && after(true, two) == (2, false, 0)
+}
+
+test "the longest pass and keys that are taken fit in a first message" {
+    let text = "{\"type\":\"join\",\"pass\":\"\",\"keys\":\"\"}"
+    // `artery.passes.MAX_PASS`, and the most that the protocol takes for keys.
+    assert text.len() + artery.passes.MAX_PASS + 6144 < MAX_FIRST
+}
+
+test "strangers don't make the calls look busy, and calls do" {
+    let window = WINDOW_NS
+    for (rest, waste, least, most) in [(0u64, window * 95 / 100, 0u64, 60u64), (window / 10, 0, 850, 910), (0, window / 5, 750, 810)] {
+        let p = Pace { began: 0 }
+        for n in 0..40u64 {
+            p.wasted(waste)
+            p.rested((n + 1) * window - rest, (n + 1) * window)
+        }
+        assert p.busy >= least && p.busy <= most
+    }
+}

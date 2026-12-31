@@ -175,6 +175,8 @@ for showing and keeping what happened; what's going on now is what `GET` says.
 | `MEDIA_ADDRESSES` | required: the addresses where browsers can reach the media port, with commas between them, up to 8. `203.0.113.7:9000` is for a port that has another number outside. IPv6 is `2001:db8::7`, or `[2001:db8::7]:9000` with a port |
 | `PORT` | the TCP port for the API and browsers, 7880 unless you say otherwise |
 | `METRICS_PORT` | the TCP port for `/metrics`, 7881 unless you say otherwise |
+| `LISTEN_ON` | the IPv4 address of this machine that `PORT` listens on, and `0.0.0.0`, which is all of them, unless you say otherwise. `127.0.0.1` when your proxy is on the same machine and Artery isn't in a container, or has the machine's network |
+| `METRICS_ON` | the same for `METRICS_PORT`, and `127.0.0.1` unless you say otherwise. In a container it has to be `0.0.0.0` to be reached from outside, as `compose.yaml` has it |
 | `MEDIA_PORT` | the UDP port for everyone's media, 7882 unless you say otherwise |
 | `MEDIA_TCP_PORT` | the TCP port for the media of those whose network blocks UDP. The same number as `MEDIA_PORT` unless you say otherwise, and `off` for none. A number of its own has to be the same outside |
 | `CLIENT_FILE` | where `artery.js` is. The container has it already |

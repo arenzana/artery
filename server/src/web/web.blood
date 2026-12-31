@@ -78,24 +78,40 @@ pub layer WorkerHandler.Server: http.WorkerHandler needs { Engine } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(asked(meta.route_id, req)) }
 }
 
-/// A number for whoever a proxy says it's asking for, or 0 without one. It's the last address, which is the one that the
+/// The number of everybody whose address can't be read. They share one, since a limit that a strange spelling gets past is none.
+/// No network of IPv6 begins with zeros, so this is nobody else's.
+const UNREADABLE: u64 = 1
+
+/// An address without what some proxies write around it: brackets, a port, or `::ffff:` before one of IPv4.
+fn bare(text: str) -> str {
+    if text.starts_with("[") {
+        let end = text.find("]") catch { NotFound {} => return text.clone() }
+        return text[1..end].clone()
+    }
+    let parts = text.split(":")
+    if parts.len() == 2 { return parts[0].clone() }
+    text.clone()
+}
+
+/// A number for whoever a proxy says it's asking for, or 0 without a proxy. It's the last address, which is the one that the
 /// proxy saw itself: anybody can send the ones before. Of IPv6 only the first half counts, since one customer has at least
 /// all of the rest.
 pub fn origin_of(forwarded: Option<str>) -> u64 {
     let .Some(all) = forwarded else { return 0 }
     let parts = all.split(",")
-    let last = if parts.is_empty() { "" } else { parts[parts.len() - 1].trim() }
-    if (try std.sys.Ipv4Addr.parse(last)) is .Ok(ip) {
-        let bytes = ip.octets()
-        // No network of IPv6 begins with zeros, so this is nobody else's number.
-        return 0x1_0000_0000 + bytes[0].to_u64() * 0x100_0000 + bytes[1].to_u64() * 0x1_0000 + bytes[2].to_u64() * 0x100 + bytes[3].to_u64()
-    }
-    let .Ok(ip) = (try std.sys.Ipv6Addr.parse(last)) else { return 0 }
+    let last = if parts.is_empty() { "" } else { bare(parts[parts.len() - 1].trim()) }
+    if (try std.sys.Ipv4Addr.parse(last)) is .Ok(ip) { return of_v4(ip.octets()) }
+    let .Ok(ip) = (try std.sys.Ipv6Addr.parse(last)) else { return UNREADABLE }
     let bytes = ip.octets()
+    // A proxy that listens on both families at once writes IPv4 in this way.
+    if bytes[..10].all({ b => b == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff { return of_v4(bytes[12..]) }
     let number: u64 = 0
     for i in 0..8 { number = number * 256 + bytes[i].to_u64() }
-    number
+    if number == 0 { UNREADABLE } else { number }
 }
+
+/// As with `UNREADABLE`, no network of IPv6 has these.
+fn of_v4(bytes: [u8]) -> u64 { 0x1_0000_0000 + std.bytes.load_u32_be(bytes, 0).to_u64() }
 
 /// Answers the upgrade. Any page may ask, since it's the pass that lets somebody in, and never a cookie.
 fn upgraded(req: http.Request) -> http.Outcome {

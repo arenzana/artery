@@ -9,8 +9,10 @@
 
 ![A great tree whose red sap reaches seven treehouses, with someone talking in each](brand/treehouses.webp)
 
-> **Early days.** Calls work between Chrome's, Safari's and Firefox's engines, with voices, cameras and screens, on
-> one computer so far. They're [encrypted end to end](docs/encryption.md), and **no cryptographer has reviewed that**. Don't put it on the internet yet.
+> **Early days.** Calls work between Chrome's, Safari's and Firefox's engines, with voices, cameras and screens, on one
+> computer so far. They're [encrypted end to end](docs/encryption.md), and **no cryptographer has reviewed that**. An AI
+> model has reviewed and fuzzed the server, and no person from outside has. [Security](docs/SECURITY.md) says what that
+> leaves open.
 
 Your app decides who may join a call. Artery does the rest: each person sends their voice, camera and screen once, and
 Artery passes them on to everybody else, in the size each one needs.
@@ -68,7 +70,8 @@ It passes media on without mixing or re-encoding it, so it needs little CPU.
 | For your server: the HTTP API, webhooks and metrics | built |
 | Cameras and shared screens, each sent in two sizes | built |
 | End-to-end encryption, post-quantum from the start, and safety codes | built, not reviewed |
-| Ready for others: a review of the server, one of the encryption by a cryptographer, a release | to do |
+| A review of the server, with fuzzing | done by an AI model, not by a person |
+| Ready for others: a review of the server by a person, one of the encryption by a cryptographer, a release | to do |
 
 [Blood Diamond](https://github.com/arenzana/blooddiamond), a team chat, will be the first app to use it. It's written
 in [Blood](https://blood-lang.org).
@@ -79,5 +82,6 @@ in [Blood](https://blood-lang.org).
 
 ## Security
 
-Artery isn't ready for the internet. What it's built on, what nobody has audited, and its known weaknesses are in
-[docs/SECURITY.md](docs/SECURITY.md).
+An AI model reviewed the server and fuzzed it, and what it found was fixed or written down. No person from outside has
+reviewed it, and no cryptographer the encryption. What it's built on, what nobody has audited, and its known weaknesses
+are in [docs/SECURITY.md](docs/SECURITY.md). Read that and [hosting](docs/hosting.md) before you put it on the internet.

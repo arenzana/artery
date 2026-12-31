@@ -104,24 +104,35 @@ function frame(opcode, payload, { fin = true, masked = true, length = payload.le
   return Buffer.concat([...head, masked ? Buffer.alloc(4) : Buffer.alloc(0), payload]);
 }
 
+/** One that has shown a pass, and may say more than a stranger. */
+async function rawMember() {
+  const it = raw();
+  await it.isOpen;
+  it.socket.write(frame(1, Buffer.from(JSON.stringify({ type: "join", pass: pass("quiet", "eve") }))));
+  await until("in", () => it.got.includes('"joined"'));
+  return it;
+}
+
 test("frames that break the rules close only their own WebSocket, with the right code", async () => {
   const text = Buffer.from('{"type":"ping"}');
-  for (const [name, bytes, code] of [
+  for (const [name, bytes, code, isMember] of [
     ["no mask", frame(1, text, { masked: false }), 1002],
     ["binary", frame(2, text), 1003],
     // The library calls this a broken frame. RFC 6455 only asks that the connection fails.
     ["not UTF-8", frame(1, Buffer.from([0xff, 0xfe])), 1002],
-    ["not UTF-8, in pieces", Buffer.concat([frame(1, Buffer.from([0xf0, 0x9f]), { fin: false }), frame(0, Buffer.from([0x41]))]), 1007],
-    ["too long", frame(1, Buffer.alloc(300_000, 97)), 1009],
+    ["not UTF-8, in pieces", Buffer.concat([frame(1, Buffer.from([0xf0, 0x9f]), { fin: false }), frame(0, Buffer.from([0x41]))]), 1007, true],
+    ["too long", frame(1, Buffer.alloc(300_000, 97)), 1009, true],
+    ["too long for a stranger", frame(1, Buffer.alloc(16_385, 97)), 1009],
+    ["a stranger's text in pieces", frame(1, text, { fin: false }), 1009],
     ["a length of 2^62", frame(1, text, { length: 2 ** 62 }), 1009],
     ["a continuation of nothing", frame(0, text), 1002],
     ["a long ping", frame(9, Buffer.alloc(200)), 1002],
     ["a ping in pieces", frame(9, text, { fin: false }), 1002],
     ["reserved bits", Buffer.concat([Buffer.from([0xf1]), frame(1, text).subarray(1)]), 1002],
     ["an unknown opcode", frame(5, text), 1002],
-    ["a text inside another", Buffer.concat([frame(1, text, { fin: false }), frame(1, text)]), 1002],
+    ["a text inside another", Buffer.concat([frame(1, text, { fin: false }), frame(1, text)]), 1002, true],
   ]) {
-    const it = raw();
+    const it = isMember ? await rawMember() : raw();
     await it.isOpen;
     it.socket.write(bytes);
     await until(name, () => it.code() !== undefined || it.isClosed, 6000);
@@ -132,12 +143,30 @@ test("frames that break the rules close only their own WebSocket, with the right
 });
 
 test("a message in endless pieces stops at the limit", async () => {
-  const it = raw();
-  await it.isOpen;
+  const it = await rawMember();
   it.socket.write(frame(1, Buffer.alloc(60_000, 97), { fin: false }));
   for (let i = 0; i < 10 && !it.isClosed; i++) it.socket.write(frame(0, Buffer.alloc(60_000, 97), { fin: false }));
   await until("the close", () => it.code() === 1009 || it.isClosed, 6000);
   it.socket.destroy();
+});
+
+test("a crowd of strangers holds next to no memory, however much each sends", async () => {
+  const before = memory();
+  const crowd = Array.from({ length: 90 }, raw);
+  await Promise.all(crowd.map((it) => it.isOpen));
+  // As much of a first message as is taken, and then the start of one that isn't.
+  for (const it of crowd.slice(0, 45)) it.socket.write(frame(1, Buffer.alloc(16_000, 97), { length: 16_384 }));
+  for (const it of crowd.slice(45)) it.socket.write(Buffer.concat([frame(1, Buffer.alloc(200_000, 97), { fin: false }), frame(0, Buffer.alloc(200_000, 97), { fin: false, length: 262_000 })]));
+  await until("the greedy ones are told", () => crowd.slice(45).every((it) => it.isClosed || it.code() === 1009));
+  console.log(`    memory went from ${before.toFixed(0)} to ${memory().toFixed(0)} MB`);
+  assert.ok(memory() < before + 10);
+  for (const it of crowd) it.socket.destroy();
+  await isWell();
+});
+
+test("the longest keys that are taken get in with their pass", async () => {
+  const text = pass("long", "eve", { data: "x".repeat(1000), name: "\u00e9".repeat(128) });
+  (await joinBare(artery, text, { type: "join", pass: text, keys: "a".repeat(6144) })).close();
 });
 
 test("one that never reads is dropped before it costs much memory", async () => {
@@ -237,6 +266,27 @@ test("a storm of datagrams from strangers gets no answer, and nobody notices", a
   assert.ok(strangers > count / 4);
   assert.ok(memory() < before + 30);
   stranger.close();
+});
+
+test("a flood of datagrams from strangers doesn't make the calls look busy", async () => {
+  const strangers = await Promise.all(Array.from({ length: 4 }, async () => {
+    const socket = createSocket("udp4");
+    await new Promise((done) => socket.connect(artery.mediaPort, "127.0.0.1", done));
+    return socket;
+  }));
+  const packet = randomBytes(60);
+  const [first, began, seen] = [await artery.metrics(), Date.now(), []];
+  while (Date.now() - began < 3000) {
+    await Promise.all(strangers.map((it) => new Promise((done) => { for (let i = 0; i < 250; i++) it.send(packet, i === 249 ? done : () => {}); })));
+    if (Date.now() - began > 1000 + 250 * seen.length) seen.push((await artery.metrics()).busy_thousandths);
+  }
+  const rate = ((await artery.metrics()).packets_from_strangers_total - first.packets_from_strangers_total) / 3;
+  for (const it of strangers) it.close();
+  console.log(`    ${rate.toFixed(0)} a second, and at most ${Math.max(...seen)} thousandths busy`);
+  // Beyond 750 nobody new gets in. Each datagram takes about 3 microseconds, which would be 3 thousandths for a thousand.
+  assert.ok(rate > 20_000, `only ${rate} a second`);
+  assert.ok(Math.max(...seen) < 30 + rate / 1000, `${seen}`);
+  await isWell();
 });
 
 /** A TCP connection to the media port, that says when it was closed. */

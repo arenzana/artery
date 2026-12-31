@@ -4,6 +4,9 @@ namespace artery.config
 pub struct Config {
     pub port: u16
     pub metrics_port: u16
+    /// The addresses of this machine that those two listen on.
+    pub listen_on: std.sys.Ipv4Addr
+    pub metrics_on: std.sys.Ipv4Addr
     pub media_port: u16
     /// Where browsers reach the media port.
     pub addresses: Vec<std.sys.SocketAddr>
@@ -24,6 +27,13 @@ fn port_of(name: str, usual: u16) -> u16 needs { std.sys.Env } fails { Bad } {
     let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow => 0 }
     if n == 0 || n > 65535 { fail Bad { message: "$name must be a number from 1 to 65535" } }
     n.to_u16()
+}
+
+/// Reads the address of this machine that a port listens on. Only IPv4, as that's all the HTTP server takes.
+pub fn place_of(name: str, given: Option<str>, usual: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr fails { Bad } {
+    let text = (given ?? "").trim()
+    if text.is_empty() { return usual }
+    std.sys.Ipv4Addr.parse(text) catch { std.Malformed { .. } => fail Bad { message: "$name must be an IPv4 address of this machine, or 0.0.0.0 for all of them" } }
 }
 
 /// Whether browsers could reach an address from another machine or their own. Those that only mean something on one cable, and
@@ -70,6 +80,9 @@ pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Bad } {
     Config {
         port: port_of("PORT", 7880)?
         metrics_port: port_of("METRICS_PORT", 7881)?
+        listen_on: place_of("LISTEN_ON", std.sys.Env.var("LISTEN_ON"), std.sys.Ipv4Addr.UNSPECIFIED)?
+        // It has no password, so nobody else sees it unless somebody meant them to.
+        metrics_on: place_of("METRICS_ON", std.sys.Env.var("METRICS_ON"), std.sys.Ipv4Addr.LOCALHOST)?
         media_port
         addresses, tcp_port, tcp
         apps: read_apps(text)?

@@ -53,3 +53,52 @@ test "any two descriptions at all can be compared, and never trap" {
         only_offered(texts[0], texts[1]).len() <= texts[0].len() * 2 + 2
     }
 }
+
+fn address(n: u64) -> std.sys.SocketAddr { .V4 { ip: std.sys.Ipv4Addr.from_bits(0x0a00_0000 + n.to_u32()), port: 9 } }
+
+test "a budget lets a burst through, then only as much as it earns" {
+    let p = Purse {}
+    let now = 100_000 * MS
+    let went: u64 = 0
+    for _ in 0..50 { if p.pays(10 * MS, 100 * MS, now) { went += 1 } }
+    assert went == 10 && !p.pays(1, 100 * MS, now)
+    for n in 1..=100u64 { if p.pays(10 * MS, 100 * MS, now + n * 5 * MS) { went += 1 } }
+    assert went == 10 + 50
+    // What was done already is paid for later.
+    let q = Purse {}
+    q.owes(1000 * MS, now)
+    assert !q.pays(1, 100 * MS, now + 800 * MS) && q.pays(1, 100 * MS, now + 901 * MS)
+}
+
+test "a few new addresses may ask at once, and then one every five seconds" {
+    let o = Origins {}
+    let went: u64 = 0
+    for n in 0..100u64 { if o.admits(address(n), 1000 * MS) { went += 1 } }
+    assert went == MAX_ORIGINS
+    for n in 100..200u64 { if o.admits(address(n), 11_000 * MS) { went += 1 } }
+    assert went == MAX_ORIGINS + 2
+    for n in 200..400u64 { let _ = o.admits(address(n), n * 6000 * MS) }
+    assert o.known.len() == KNOWN_ORIGINS
+}
+
+test "a connection may name many streams at once, then one every five seconds, and never more than so many" {
+    let n = Named {}
+    let went: u64 = 0
+    for ssrc in 0..5000u32 { if n.admits(ssrc, 1000 * MS) { went += 1 } }
+    assert went == MAX_STREAMS_AT_ONCE && n.known.len() == went
+    // Those that were named stay, and one more may come after a while.
+    assert n.admits(7, 1000 * MS) && !n.admits(9000, 5999 * MS) && n.admits(9000, 6001 * MS)
+    for ssrc in 10_000..40_000u32 { let _ = n.admits(ssrc, ssrc.to_u64() * 5000 * MS) }
+    assert n.known.len() == MAX_STREAMS && n.admits(7, 1_000_000_000 * MS)
+}
+
+test "any packet at all is sorted, and its stream counted, without a trap" {
+    let s = Streams {}
+    verify.property(seed: 31, trials: 20_000) { mut t =>
+        let bytes: Vec<u8> = [t.pick(256).to_u8() for _ in 0..t.pick(20)]
+        if bytes.len() > 1 && t.pick(2) == 0 { bytes[0] = 0x80; bytes[1] = 180 + t.pick(50).to_u8() }
+        let _ = s.admits(bytes, 1000 * MS)
+        s.media.known.len() <= MAX_STREAMS_AT_ONCE && s.reports.known.len() <= MAX_STREAMS_AT_ONCE
+    }
+    assert s.media.known.len() == MAX_STREAMS_AT_ONCE && s.reports.known.len() == MAX_STREAMS_AT_ONCE
+}

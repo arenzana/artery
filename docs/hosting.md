@@ -7,7 +7,7 @@
 | 7880, TCP | the API, `artery.js` and the WebSocket | yes, with HTTPS |
 | 7882, UDP | sound and pictures | no, straight to Artery |
 | 7882, TCP | the same, for people whose network blocks UDP | no, straight to Artery |
-| 7881, TCP | `/metrics` | keep it private |
+| 7881, TCP | `/metrics` | keep it private: it listens on `127.0.0.1` unless `METRICS_ON` says otherwise |
 
 Browsers give a page the microphone only over HTTPS, or on `localhost`. So a page on `http://192.168.1.10` can't make
 calls, whatever Artery does.
@@ -48,11 +48,20 @@ calls.example.com {
 
 Caddy says by itself who each request is from, in `X-Forwarded-For`. Artery needs that to limit how many connections one
 address can hold. The port has to be out of reach but through the proxy, or anyone could write that header themselves.
+Outside Docker, `LISTEN_ON=127.0.0.1` sees to that. The proxy has to write the address into one header, after what was
+there: Artery reads the first `X-Forwarded-For` and takes the last address in it. Those that it can't read share one
+limit.
 
 **nginx**
 
 ```nginx
+# Outside `server`. Artery has the same limit, but these connections never get to it.
+limit_conn_zone $binary_remote_addr zone=artery:10m;
+```
+
+```nginx
 location / {
+    limit_conn artery 100;
     proxy_pass http://127.0.0.1:7880;
     proxy_http_version 1.1;
     proxy_set_header Host       $host;
@@ -79,8 +88,66 @@ people come from outside.
 - Use the same port inside and out, since Artery tells browsers which one to use. If you can't, put the outer one in
   `MEDIA_ADDRESSES`, as `203.0.113.7:9000`.
 - Artery can't find out the machine's address from inside a container, so `MEDIA_ADDRESSES` is needed.
-- Artery isn't root in there, and has to be able to read `apps.json`.
-- The repository's `compose.yaml` has all of this.
+- `apps.json` has your apps' secrets in it, so only Artery should be able to read it. It's user 65532 in there:
+  `sudo chown 65532 apps.json && sudo chmod 400 apps.json`.
+- `/metrics` needs `-e METRICS_ON=0.0.0.0` to be reached from outside the container. Publish it for the machine only, as
+  `-p 127.0.0.1:7881:7881`.
+- The repository's `compose.yaml` has all of this, and limits for memory, processes and open files. A call in which 25
+  people all have their camera on can take 1 GB, and it allows 2.
+
+### With the machine's own network
+
+On some machines Docker makes no networks, as when it may not change the firewall. Then Artery can use the machine's.
+Nothing is published any more, so it's Artery that has to keep the API and the counts to the machine. Put this in
+`compose.override.yaml`, beside `compose.yaml`:
+
+```yaml
+services:
+  artery:
+    network_mode: host
+    ports: !reset []
+    environment:
+      LISTEN_ON: 127.0.0.1
+      METRICS_ON: 127.0.0.1
+```
+
+`docker compose config` shows what comes of the two, and `ss -lntu` afterwards what's open: 7880 and 7881 on `127.0.0.1`
+only, and 7882 on every address, for UDP and TCP. **Without those two lines anyone can reach the API without your proxy,
+and write any `X-Forwarded-For`.** 7882 has to be open in the machine's own firewall, since Docker doesn't open it now.
+Media over TCP can't be on 443 in this way: ports below 1024 need rights that the container hasn't got, and it would
+take that port on every address, your proxy's too. `!reset` needs Docker Compose 2.24 or later.
+
+## Against floods
+
+Artery throws away what isn't for a call in about 3 microseconds a datagram, and that doesn't keep anybody from joining.
+But they still take time and bandwidth, and with Docker's own networks the system also remembers each address that sends
+one (conntrack), until its table is full and the machine takes no new connections. A limit for each address, before any
+of that, helps against whoever uses their own. Save this as `/etc/artery/flood.nft`:
+
+```nft
+table inet artery {}
+delete table inet artery
+table inet artery {
+	set v4 { type ipv4_addr; flags dynamic, timeout; timeout 10s; size 65536; }
+	set v6 { type ipv6_addr; flags dynamic, timeout; timeout 10s; size 65536; }
+	chain media {
+		type filter hook prerouting priority raw; policy accept;
+		udp dport 7882 update @v4 { ip saddr limit rate over 10000/second burst 20000 packets } drop
+		udp dport 7882 update @v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10000/second burst 20000 packets } drop
+	}
+}
+```
+
+`sudo nft -f /etc/artery/flood.nft` puts it in place, or puts a new one in place of the old, and changes no other rules.
+It's gone after a restart of the machine, so have a service of yours run that. One browser with a camera and a screen
+sends at most about 1500 a second, so 10,000 leaves room for several behind one router. An office that shares one
+address may need more.
+
+**firewalld** has no limit for each address: that of its rich rules is for everybody together, so one stranger could use
+it up for all. The table above works beside it, since each keeps to its own.
+
+It doesn't help against forged addresses, nor when your connection itself is full. Only whoever brings you the internet
+can do something about those.
 
 ## How much bandwidth
 
@@ -120,6 +187,8 @@ Work down the list. The first two are the usual ones.
 - **Updating:** a restart interrupts every call for a few seconds. Do it when `/metrics` says there are none. It also
   forgets who was put out, whose passes work again until they expire.
 - **Backups:** `apps.json` is all there is.
-- **Room:** one core does all the calls. On the Mac we [tried it on](TRIAL.md), that was enough for 120 to 135 people talking in
-  calls of ten over loopback, and we expect about 60 over its network address. Linux may differ: measure yours. Whoever comes after that is refused as `busy`, and the rest don't notice.
+- **Room:** one core does all the calls. On the Mac we [tried it on](TRIAL.md), that was enough for 120 to 135 people
+  talking in calls of ten over loopback, and we expect about 60 over its network address. Linux may differ: measure
+  yours. Memory goes with cameras: about 1.5 MB for each that somebody sees, however small. Whoever comes after that is
+  refused as `busy`, and the rest don't notice.
 - **Watching:** ask `/up` every minute. It checks that the media port is open here, not that the world can reach it.

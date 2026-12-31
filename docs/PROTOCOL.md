@@ -16,6 +16,9 @@ The first message has to come within 10 seconds, and be one of these:
 `keys` are your public ones if the call is [encrypted end to end](encryption.md), and it isn't if you leave them out. The first in a call decides
 for everyone. Artery only passes them on.
 
+It has to be one frame of 16 KiB at most, which the longest pass and keys fit in. Anything longer, or in pieces, is
+closed with 1009. Once you're in, a message can have 256 KiB.
+
 Both are answered with who's here, not counting you:
 
 ```json
@@ -76,6 +79,11 @@ There's one `RTCPeerConnection`. The browser always offers, and Artery only answ
 (`a=group:BUNDLE`, `a=rtcp-mux`). Artery's candidates are in the answer, for UDP and for TCP (RFC 6544, passive). It ignores yours, and learns your address from
 your first checks. A picture can come in two sizes, as simulcast with the `rid`s `s` and `l`, or in one without a `rid`. If
 the network changed, offer again with an ICE restart.
+
+**Limits:** one connection may send 2000 packets and 2.5 MB of media a second, with three seconds' worth at once, and
+2000 reports, where each packet that you ask for again counts as one. What's over that is dropped, not refused. Browsers
+get nowhere near it. It may also name 1024 streams (SSRCs) at once and then one more every 5 seconds, and ask from 20
+addresses and then from one more every 5 seconds.
 
 ## Keys
 

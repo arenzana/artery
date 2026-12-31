@@ -129,7 +129,7 @@ fn Core.totals(c: Core) -> str {
     for (name, kind, value) in [
         ("calls", "gauge", calls), ("people", "gauge", people), ("tracks", "gauge", tracks), ("busy_thousandths", "gauge", c.busy), ("joins_total", "counter", n.joins), ("refusals_total", "counter", n.refusals)
         ("packets_received_total", "counter", n.packets_in), ("bytes_received_total", "counter", n.bytes_in), ("packets_sent_total", "counter", n.packets_out)
-        ("bytes_sent_total", "counter", n.bytes_out), ("packets_unsent_total", "counter", n.unsent), ("packets_from_strangers_total", "counter", n.strangers)
+        ("bytes_sent_total", "counter", n.bytes_out), ("packets_unsent_total", "counter", n.unsent), ("packets_from_strangers_total", "counter", n.strangers), ("packets_over_budget_total", "counter", n.excess)
     ] { lines.push("# TYPE artery_$name $kind\nartery_$name $value\n") }
     std.text.join(lines, "")
 }

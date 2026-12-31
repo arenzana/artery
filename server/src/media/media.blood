@@ -68,8 +68,9 @@ pub linear struct Link {
     /// The names that packets find this connection by: the present one, and during a restart the one before.
     pub ufrag: str
     pub former: Option<str>
-    /// Set when `ufrag` changed, for whoever keeps the router.
+    /// Set when `ufrag` changed, for whoever keeps the router, with the names that nothing comes by any more.
     pub renamed: bool
+    pub retired: Vec<str> = []
     /// Where the browser can reach us.
     priv addresses: Vec<std.sys.SocketAddr>
     priv tcp: Vec<std.sys.SocketAddr>
@@ -85,6 +86,71 @@ pub linear struct Link {
     priv flight: Flight
     /// The last offer, whose sections the answer has to keep to.
     priv offer: str = ""
+    priv streams: Streams = Streams {}
+    priv origins: Origins = Origins {}
+}
+
+/// What a datagram is, by its first bytes.
+@derive(Copy, Eq, Show)
+pub enum Sort { Media, Report, Other }
+
+/// The library sorts them in the same way, so that nothing gets past as something else.
+pub fn sort_of(packet: [u8]) -> Sort {
+    match mux.classify(packet) {
+        .Some(.Rtp) => .Media
+        .Some(.Rtcp) => .Report
+        _ => .Other
+    }
+}
+
+/// How many streams of media, and as many of reports, one connection may name at once, how long it takes until it may name
+/// one more, and how many it may in all. The library remembers each for as long as the connection lasts, in about 280 bytes. A
+/// browser names at most four for each thing it sends, the same ones when that's off and on again or the network changes, so
+/// with the eight things that an offer may have, it comes to 32. Two real ones that kept going off and on named 9 between them.
+///
+/// They're counted before anything is decrypted, so somebody who can forge a browser's address can use them up. Then the
+/// browser can begin nothing new until a few seconds after that ends, and what it sends already goes on.
+const MAX_STREAMS_AT_ONCE: u64 = 1024
+const STREAM_NS: u64 = 5_000_000_000
+const MAX_STREAMS: u64 = 16_384
+
+/// Streams that were named (RFC 3550's SSRC), which stand in each packet for anyone to read.
+struct Named { known: Map<u32, bool> = Map.new(), purse: Purse = Purse {} }
+
+fn Named.admits(mut n: Named, ssrc: u32, now: u64) -> bool {
+    if n.known.contains(ssrc) { return true }
+    if n.known.len() >= MAX_STREAMS || !n.purse.pays(STREAM_NS, MAX_STREAMS_AT_ONCE * STREAM_NS, now) { return false }
+    n.known.insert(ssrc, true)
+    true
+}
+
+struct Streams { media: Named = Named {}, reports: Named = Named {} }
+
+/// Whether the library may see a packet. One too short to name a stream does no harm: the library refuses it by itself.
+fn Streams.admits(mut s: Streams, packet: [u8], now: u64) -> bool {
+    match sort_of(packet) {
+        .Media => packet.len() < 12 || s.media.admits(std.bytes.load_u32_be(packet, 8), now)
+        .Report => packet.len() < 8 || s.reports.admits(std.bytes.load_u32_be(packet, 4), now)
+        .Other => true
+    }
+}
+
+/// How many new addresses may ask at once whether they reach us, and how long it takes until one more may.
+const MAX_ORIGINS: u64 = 20
+const ORIGIN_NS: u64 = 5_000_000_000
+/// How many are remembered.
+const KNOWN_ORIGINS: u64 = 64
+
+/// The addresses that a browser has asked from. Each is answered and asked in return, nine packets for its one, and whoever is in
+/// a call can write anybody's address on theirs. A browser has one for each network of its machine, and seldom a new one.
+struct Origins { known: Vec<std.sys.SocketAddr> = [], purse: Purse = Purse {} }
+
+/// Whether an address that wasn't known may be answered.
+fn Origins.admits(mut o: Origins, from: std.sys.SocketAddr, now: u64) -> bool {
+    if !o.purse.pays(ORIGIN_NS, MAX_ORIGINS * ORIGIN_NS, now) { return false }
+    if o.known.len() >= KNOWN_ORIGINS { let _ = o.known.try_remove(0) }
+    o.known.push(from)
+    true
 }
 
 /// Opus and VP8, which every browser has. One codec of each means that whatever one sends, all can play.
@@ -202,6 +268,7 @@ fn Link.drive(mut l: Link, now: u64, mut out: Vec<Sent>, mut heard: Vec<Heard>) 
                 }
                 .Gather => give_addresses(mut l, now)
                 .RestartIce { local } => {
+                    l.retire()
                     l.former = .Some(l.ufrag.clone())
                     l.ufrag = local.ufrag.clone()
                     l.renamed = true
@@ -240,13 +307,18 @@ fn Link.drive(mut l: Link, now: u64, mut out: Vec<Sent>, mut heard: Vec<Heard>) 
     l.due = std.num.min(std.num.min(agent, connection), l.flight.due)
 }
 
+/// Gives up the name from before a restart.
+fn Link.retire(mut l: Link) {
+    if std.mem.replace(mut l.former, .None) is .Some(old) { l.retired.push(old) }
+}
+
 /// Does what the ICE agent asks for.
 fn Link.obey_agent(mut l: Link, now: u64, mut out: Vec<Sent>) needs { blood_crypto.Native } {
     for effect in move l.agent.take_effects() {
         match move effect {
             .Transmit { to, packet, .. } => out.push(Sent { to, packet: move packet })
-            .Data { packet } => { if is_dtls(packet) { l.flight.is_heard = true }; l.connection.receive(move packet, now) }
-            .Selected { local, remote } => { l.former = .None; l.renamed = true; l.connection.selected(move local, move remote, now) }
+            .Data { packet } => { if is_dtls(packet) { l.flight.is_heard = true }; if l.streams.admits(packet, now) { l.connection.receive(move packet, now) } }
+            .Selected { local, remote } => { l.retire(); l.renamed = true; l.connection.selected(move local, move remote, now) }
             .Changed { state } => l.connection.ice_state(state)
             .Gathered { .. } | .Resolve { .. } => ()
         }
@@ -298,6 +370,8 @@ fn Link.path_of(mut l: Link, from: std.sys.SocketAddr, packet: [u8], now: u64) -
 
 /// Takes a datagram that was sent to this connection.
 pub fn Link.receive(mut l: Link, from: std.sys.SocketAddr, move packet: Vec<u8>, now: u64, mut out: Vec<Sent>, mut heard: Vec<Heard>) needs { blood_crypto.Native } {
+    // Nobody can write another's address on a TCP connection, and only a check that's signed gets an answer.
+    if link_for(from) != LINK_TCP && !l.origins.known.contains(from) && l.choice_in(packet) is .Some(_) && !l.origins.admits(from, now) { return }
     let path = l.path_of(from, packet, now)
     l.agent.apply(.Packet { link: path, from, packet: move packet }, now) ?? ()
     l.obey_agent(now, mut out)

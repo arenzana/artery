@@ -1,7 +1,7 @@
 # Artery's documentation
 
-> Everything here is built. **No cryptographer has reviewed the encryption**, and nobody but its makers the rest.
-> There's been no release, and nobody but its makers has reviewed it.
+> Everything here is built, and there's been no release. **No cryptographer has reviewed the encryption.** An AI model
+> reviewed the server, and no person from outside has: [Security](SECURITY.md) has the details.
 
 **Start here**
 - [Getting started](getting-started.md): from nothing to two people talking

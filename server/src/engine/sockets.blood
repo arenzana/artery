@@ -18,6 +18,9 @@ const MAX_FROM_ONE: u64 = 100
 /// How often it's worked out how busy this thread is.
 const WINDOW_NS: u64 = 250_000_000
 const READ_BYTES: u64 = 65_536
+/// The most bytes in a message before a pass was shown, which has to come in one piece. The longest pass and keys that are
+/// taken make 14,400, and those of `artery.js` about 2000. Strangers would otherwise have a quarter of a megabyte each.
+const MAX_FIRST: u64 = 16_384
 /// How many datagrams are read before WebSockets and timers have a turn.
 const TURN: u64 = 256
 /// The same of one TCP connection. Few, since one person can have several, and tiny packets come faster than they're looked at.
@@ -98,6 +101,8 @@ struct Peer {
     closing: Option<u64> = .None
     writable: bool = false
     from: u64 = 0
+    /// Whether it has shown a pass.
+    is_in: bool = false
 }
 
 /// What to do with a WebSocket after a step.
@@ -120,10 +125,12 @@ fn send_text(mut p: Peer, text: str) -> Next {
 
 fn close_code(payload: [u8]) -> u16 { if payload.len() < 2 { 1005 } else { payload[0].to_u16() * 256 + payload[1].to_u16() } }
 
-/// Takes each whole frame out of what arrived, and adds whole texts to `said`.
+/// Takes each whole frame out of what arrived, and adds whole texts to `said`. Of a stranger's it takes one, since what may
+/// come after that depends on it.
 fn take(mut p: Peer, mut said: Vec<str>, now: u64) -> Next {
-    loop {
-        match http.ws_decode_frame(p.rx.view_of(), artery.protocol.MAX_MESSAGE) {
+    let most = if p.is_in { artery.protocol.MAX_MESSAGE } else { MAX_FIRST }
+    while p.is_in || said.is_empty() {
+        match http.ws_decode_frame(p.rx.view_of(), most) {
             .Incomplete => return .Keep
             .TooLarge { .. } => { send_close(mut p, 1009, now); p.rx.clear(); return .Keep }
             .Malformed => { send_close(mut p, 1002, now); p.rx.clear(); return .Keep }
@@ -148,11 +155,13 @@ fn take(mut p: Peer, mut said: Vec<str>, now: u64) -> Next {
             }
         }
     }
+    .Keep
 }
 
 /// Adds a frame to the message it's part of. False once it closed the socket.
 fn gather(mut p: Peer, frame: http.WsFrame, mut said: Vec<str>, now: u64) -> bool {
     if frame.opcode == http.WS_OPCODE_BINARY { send_close(mut p, 1003, now); return false }
+    if !frame.fin && !p.is_in { send_close(mut p, 1009, now); return false }
     let first = frame.opcode == http.WS_OPCODE_TEXT
     if first == (p.parts is .Some(_)) { send_close(mut p, 1002, now); return false }
     let whole = std.mem.take(mut p.parts) ?? std.bytes.Bytes.new()
@@ -202,6 +211,8 @@ linear struct Engine {
     last: u64
     /// How many WebSockets there are from each address.
     crowds: Map<u64, u64>
+    /// How long was spent since the last look on datagrams from strangers, and on those over somebody's budget.
+    wasted: u64 = 0
 }
 
 /// Counts one more or one fewer WebSocket from an address.
@@ -215,6 +226,10 @@ fn Engine.count(mut e: Engine, from: u64, is_new: bool) {
 /// How much of its time a thread spends working, in thousandths, over about a second.
 @derive(Copy)
 struct Pace { began: u64, idle: u64 = 0, busy: u64 = 0 }
+
+/// What was spent on datagrams that nobody here had a use for doesn't count, or whoever sends enough of them could keep people
+/// out of calls that there's room for. Calls that need too much still close the door by themselves.
+fn Pace.wasted(mut p: Pace, ns: u64) { p.idle += ns }
 
 fn Pace.rested(mut p: Pace, from: u64, until: u64) {
     p.idle += until.saturating_sub(from)
@@ -244,7 +259,8 @@ fn Engine.settle(mut e: Engine, id: u64, move p: Peer, next: Next, now: Now, mut
 fn Engine.hear(mut e: Engine, id: u64, now: Now, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, blood_crypto.Native } {
     let .Some(p) = e.peers.remove(id) else { return }
     let f = std.os.from_raw(p.fd)
-    let got = try std.sys.Net.recv_upto(f, mut p.rx, READ_BYTES)
+    // With the 14 bytes that a frame has before its message.
+    let got = try std.sys.Net.recv_upto(f, mut p.rx, if p.is_in { READ_BYTES } else { MAX_FIRST + 14 })
     let _ = std.os.into_raw(move f)
     match got {
         .Ok(0) => e.settle(id, move p, .Gone(LOST), now, mut poll)
@@ -255,11 +271,17 @@ fn Engine.hear(mut e: Engine, id: u64, now: Now, mut poll: std.sys.Poller) needs
 
 /// Gives the core what a browser said, and keeps the socket or lets it go.
 fn Engine.pass_on(mut e: Engine, id: u64, move p: Peer, now: Now, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, blood_crypto.Native } {
-    let said: Vec<str> = []
-    let next = take(mut p, mut said, now.mono)
-    let is_open = p.closing is .None || next is .Gone(_)
-    for text in said { if is_open { e.core.heard(id, text, now) } }
-    e.settle(id, move p, next, now, mut poll)
+    loop {
+        let said: Vec<str> = []
+        let was_in = p.is_in
+        let next = take(mut p, mut said, now.mono)
+        let is_open = p.closing is .None || next is .Gone(_)
+        for text in said { if is_open { e.core.heard(id, text, now) } }
+        p.is_in = p.is_in || e.core.is_in(id)
+        // Whoever was let in may have said more already. Whoever wasn't is being sent away.
+        if !was_in && p.is_in && next is .Keep { continue }
+        return e.settle(id, move p, next, now, mut poll)
+    }
 }
 
 /// Does what the core asked for.
@@ -308,8 +330,12 @@ fn Engine.send_all(mut e: Engine, mut poll: std.sys.Poller) needs { std.sys.Net,
     for number in touched { if e.streams.remove(number) is .Some(stream) { e.put_back(number, move stream, true, mut poll) } }
 }
 
-fn Engine.read_media(mut e: Engine, is_v6: bool, mut buffer: std.bytes.Bytes, now: Now, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, blood_crypto.Native } {
+/// How many datagrams there were that did nothing for a call.
+fn Engine.useless(e: Engine) -> u64 { e.core.counts.strangers + e.core.counts.excess }
+
+fn Engine.read_media(mut e: Engine, is_v6: bool, mut buffer: std.bytes.Bytes, now: Now, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, blood_crypto.Native } {
     let raw = if is_v6 { e.ports.v6 ?? return } else { e.ports.v4 }
+    let began = std.sys.Clock.now()
     for _ in 0..TURN {
         buffer.clear()
         let f = std.os.from_raw(raw)
@@ -317,10 +343,16 @@ fn Engine.read_media(mut e: Engine, is_v6: bool, mut buffer: std.bytes.Bytes, no
         let _ = std.os.into_raw(move f)
         match got {
             // Nobody has an address like those we make up, so it's forged.
-            .Ok(info) => if stream_of(info.addr) is .None { let _ = e.core.packet(info.addr, buffer.view_of(), now) }
+            .Ok(info) => {
+                let before = e.useless()
+                if stream_of(info.addr) is .None { let _ = e.core.packet(info.addr, buffer.view_of(), now) } else { e.core.counts.strangers += 1 }
+                let ended = std.sys.Clock.now()
+                if e.useless() != before { e.wasted += ended.saturating_sub(began) }
+                began = ended
+            }
             .Err(why) => if why.kind is .WouldBlock { return }
         }
-        if e.core.out.len() >= 64 { e.send_all(mut poll) }
+        if e.core.out.len() >= 64 { e.send_all(mut poll); began = std.sys.Clock.now() }
     }
 }
 
@@ -375,7 +407,7 @@ fn Engine.put_back(mut e: Engine, number: u64, move s: Stream, was_open: bool, m
 }
 
 /// Reads from a connection, and gives the calls each packet as if it had come from the address that stands for it.
-fn Engine.read_stream(mut e: Engine, number: u64, now: Now, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, blood_crypto.Native } {
+fn Engine.read_stream(mut e: Engine, number: u64, now: Now, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, blood_crypto.Native } {
     let .Some(s) = e.streams.remove(number) else { return }
     let is_open = true
     // What was left of the turn before comes first, and nothing more is read until that's done.
@@ -390,7 +422,9 @@ fn Engine.read_stream(mut e: Engine, number: u64, now: Now, mut poll: std.sys.Po
     if is_open && has_more && !e.behind.contains(number) { e.behind.push(number) }
     let newly = false
     for packet in packets {
+        let (began, before) = (std.sys.Clock.now(), e.useless())
         let whose = e.core.packet(stand_in(number), packet, now)
+        if e.useless() != before { e.wasted += std.sys.Clock.now().saturating_sub(began) }
         // Only what's for somebody keeps it open.
         if whose is .Some(_) { s.heard = now.mono }
         if s.whose is .None && whose is .Some(_) { s.whose = whose; newly = true }
@@ -448,6 +482,7 @@ pub fn run(move core: Core, ports: Ports, arrivals: std.sync.Channel<Arrival>, o
         let wait = if has_more { 0 } else { std.num.max(e.core.due().saturating_sub(before), 1_000_000) }
         let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait)) ?? 0
         let now = read_clock()
+        pace.wasted(std.mem.replace(mut e.wasted, 0))
         pace.rested(before, now.mono)
         e.core.busy = pace.busy
         while orders.try_recv() is .Ok(o) {
