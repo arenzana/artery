@@ -47,8 +47,10 @@ beside shaky-firefox-chromium env PAIR=firefox-chromium node --test --test-timeo
 together
 beside sealed node_test test/sealed.test.mjs
 beside ways node_test test/ways.test.mjs
-beside pictures node_test test/pictures.test.mjs
 beside hostile node_test test/hostile.test.mjs
+together
+# By itself: on a busy machine Firefox leaves the large picture out, and a viewer rightly keeps the small one.
+beside pictures node_test test/pictures.test.mjs
 together
 beside load node test/load.mjs -calls 1,3,6,20 -people 10 -seconds 6
 together
