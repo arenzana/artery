@@ -26,10 +26,9 @@ Don't undo these without asking the owner.
 
 - **It's in Blood**, 0.0.28, not Go or Rust. The browser's client is TypeScript that apps add
   with one import. The only code of others that may be in it is reviewed cryptography, listed in
-  `docs/SECURITY.md`. We never write our own. The owner accepted `@noble/post-quantum` as an exception on
-  2026-12-31: nobody independent has audited it, but X25519 beside it is there in case it fails. No audit of
-  `@hpke/core` was found either, and the owner hasn't decided on that one. A cryptographer reviews the design before
-  1.0.0.
+  `docs/SECURITY.md`. We never write our own. The owner accepted two exceptions on 2026-12-31, as no
+  independent audit of them was found: `@noble/post-quantum`, with X25519 beside it in case it fails, and
+  `@hpke/core`, which nothing stands beside. A cryptographer reviews the design, and how both are used, before 1.0.0.
 - **It belongs to no app.** Blood Diamond is its first user, and nothing here may know about it: no names, ideas or
   shortcuts of its own. What it needs, any app has to be able to use.
 - **Easy to add to an app.** A signed pass and one import are enough for a call. Whatever makes that harder needs a very
