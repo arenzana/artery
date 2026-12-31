@@ -1,5 +1,19 @@
 // A client that only has the WebSocket, for everything that needs no sound.
+import { sleep } from "./artery.mjs";
+
 export async function joinBare(artery, pass, first = { type: "join", pass }, headers = {}) {
+  // On a small machine a test's crowd can fill Artery, which says to try again later. So that's what this does.
+  for (const began = Date.now(); ; ) {
+    try {
+      return await joinOnce(artery, pass, first, headers);
+    } catch (error) {
+      if (error.code !== "busy" || Date.now() - began > 20_000) throw error;
+      await sleep(250);
+    }
+  }
+}
+
+async function joinOnce(artery, pass, first, headers) {
   const socket = new WebSocket(`${artery.url.replace("http", "ws")}/v1/join`, { headers });
   const waiting = [];
   const messages = [];

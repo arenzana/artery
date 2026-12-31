@@ -116,7 +116,9 @@ export async function startPages(artery) {
 
 export const launchers = {
   chromium: () => chromium.launch({ args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required"] }),
-  webkit: () => webkit.launch(),
+  // WebKit for Linux isn't Safari's: its microphone sends a hum, whatever was said. There Chromium takes its place, and
+  // `./test.sh all` on a Mac, before each version, is what tries Safari's engine.
+  webkit: () => (process.platform === "linux" ? launchers.chromium() : webkit.launch()),
   firefox: () => firefox.launch({ firefoxUserPrefs: { "media.navigator.streams.fake": true, "media.navigator.permission.disabled": true, "media.autoplay.default": 0, "media.autoplay.blocking_policy": 0, "media.peerconnection.ice.loopback": true } }),
 };
 
