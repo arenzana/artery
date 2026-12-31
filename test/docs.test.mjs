@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { Keyring } from "../client/src/keys.ts";
-import { SECRET, freePort, root, startArtery, until } from "./lib/artery.mjs";
+import { SECRET, freePort, root, sign, startArtery, until } from "./lib/artery.mjs";
 import { joinBare } from "./lib/bare.mjs";
 import { startBrowsers } from "./lib/browsers.mjs";
 
@@ -37,6 +37,17 @@ test("a pass signed as passes.md says is let in, in JavaScript, Python and Go", 
     assert.deepEqual(it.joined.can, ["hear"], language);
     it.close();
   }
+});
+
+test("the request of api.md lets somebody back in", async () => {
+  const artery = await startArtery();
+  ending.push(() => artery.stop());
+  assert.equal((await artery.api("DELETE", "/calls/kitchen/people/user-42")).status, 204);
+  const enter = () => joinBare(artery, sign(claims())).then((it) => { it.close(); return "in"; }, (error) => error.code);
+  assert.equal(await enter(), "removed");
+  const forget = new Function("artery", "key", "secret", "call", "person", `return (async () => { ${code("api.md", "js").find((it) => it.includes("/ruling"))} })();`);
+  await forget(artery.url, "demo", SECRET, "kitchen", "user-42");
+  assert.equal(await enter(), "in");
 });
 
 test("the example of getting-started.md lets two windows talk", async () => {

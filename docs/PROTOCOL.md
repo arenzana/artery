@@ -132,7 +132,7 @@ An error is always the last message, and the WebSocket closes after it.
 | `pass-expired`, `pass-too-soon`, `pass-too-long` | 4000 | `exp` is past, `iat` is ahead, or they're more than 10 minutes apart |
 | `pass-over` | 4000 | `until` is past |
 | `pass-invalid` | 4000 | a field is missing or wrong. The words say which |
-| `removed` | 4000, 4001 | they were put out: on joining with a pass from before, or during the call |
+| `removed` | 4000, 4001 | they were put out during the call, or before, and [weren't let back in](api.md#from-your-server) |
 | `other-encryption` | 4000 | the call is encrypted end to end and you aren't, or the other way round |
 | `call-full`, `too-many-calls`, `too-many-devices` | 4000 | |
 | `gone` | 4000 | the place to resume isn't there any more |

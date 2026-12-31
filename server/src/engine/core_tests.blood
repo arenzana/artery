@@ -68,9 +68,11 @@ fn World.end(move w: World) needs { blood_crypto.Native } {
 
 fn signed(app: str, call: str, person: str, more: str, w: World) -> str needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
     let now = w.now().seconds()
-    let claims = "{\"iss\":\"$app\",\"call\":\"$call\",\"sub\":\"$person\",\"iat\":$now,\"exp\":${now + 300}$more}"
+    signed_text("{\"iss\":\"$app\",\"call\":\"$call\",\"sub\":\"$person\",\"iat\":$now,\"exp\":${now + 300}$more}", if app == "demo" { SECRET } else { OTHERS })?
+}
+
+fn signed_text(claims: str, secret: str) -> str needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
     let body = "${std.enc.base64_str(b"{\"alg\":\"HS256\"}", .UrlNoPad)}.${std.enc.base64_str(std.bytes.of_str(claims), .UrlNoPad)}"
-    let secret: view str = if app == "demo" { SECRET } else { OTHERS }
     "$body.${std.enc.base64_str(blood_crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(body))?, .UrlNoPad)}"
 }
 
@@ -507,7 +509,8 @@ test "somebody put out stays out, until a newer pass" {
         assert !heard(w, 1, b"without leo")
         let went: Option<bool> = try {
             let _ = w.show(old)?
-            w.pass(1)
+            // Whose clock is right can't be told, so it takes a while.
+            w.pass(601)
             let _ = w.show(signed("demo", "kitchen", "leo", "", w)?)?
             true
         }
@@ -531,6 +534,75 @@ test "rights that were taken stay taken with the old pass" {
         w.say(1, "{\"type\":\"leave\"}")
         let went: Option<bool> = try { let _ = w.show(old)?; true }
         assert went == .Some(true) && w.told(2, "joined").len() == 1 && w.told(2, "joined")[0].contains("\"can\":[\"hear\"]")
+        (move w).end()
+    }
+}
+
+/// A pass from a server whose clock is `ahead` seconds before ours.
+fn signed_ahead(person: str, ahead: i64, w: World) -> str needs { blood_crypto.Native } {
+    let at = w.now().seconds() + ahead
+    signed_text("{\"iss\":\"demo\",\"call\":\"kitchen\",\"sub\":\"$person\",\"iat\":$at,\"exp\":${at + 600}}", SECRET) ?? ""
+}
+
+test "what the app says wins over every pass from before, whichever clock was ahead" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        for is_removal in [false, true] {
+            for ahead in [-120i64, -1, 0, 1, 60, 61, 300, 600] {
+                let w = two_talking()?
+                let had = signed_ahead("leo", ahead, w)
+                let what: Ask = if is_removal { .Remove { call: "kitchen", person: "leo" } } else { .Change { call: "kitchen", person: "leo", can: JUST_HEAR } }
+                let went: Option<bool> = try {
+                    assert ask(mut w, "demo", what).status < 300
+                    w.say(1, "{\"type\":\"leave\"}")
+                    // As long as the pass could be good, and after.
+                    let was_in = false
+                    for _ in 0..22 {
+                        let at = w.show(had)?
+                        if w.told(at, "joined").len() == 1 {
+                            was_in = true
+                            assert !is_removal && w.told(at, "joined")[0].contains("\"can\":[\"hear\"]")
+                            w.say(at, "{\"type\":\"leave\"}")
+                        } else { assert ["removed", "pass-expired", "pass-too-soon"].to_vec().contains(w.code(at)) }
+                        w.pass(60)
+                    }
+                    assert was_in != is_removal
+                    true
+                }
+                assert went == .Some(true)
+                (move w).end()
+            }
+        }
+    }
+}
+
+test "somebody who was away when their rights changed comes back with the new ones" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let had = signed_ahead("leo", 0, w)
+        w.say(1, "{\"type\":\"leave\"}")
+        assert ask(mut w, "demo", .Change { call: "kitchen", person: "leo", can: JUST_HEAR }).status == 404
+        let went: Option<bool> = try { let _ = w.show(had)?; true }
+        assert went == .Some(true) && w.told(2, "joined")[0].contains("\"can\":[\"hear\"]")
+        (move w).end()
+    }
+}
+
+test "the app lets somebody back in at once by forgetting what it said" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        assert ask(mut w, "demo", .Remove { call: "kitchen", person: "leo" }).status == 204
+        // Another app has no say in it.
+        assert ask(mut w, "other", .Forget { call: "kitchen", person: "leo" }).status == 204
+        let went: Option<bool> = try {
+            let _ = w.show(signed("demo", "kitchen", "leo", "", w)?)?
+            assert w.code(2) == "removed"
+            assert ask(mut w, "demo", .Forget { call: "kitchen", person: "leo" }).status == 204
+            let _ = w.show(signed("demo", "kitchen", "leo", "", w)?)?
+            true
+        }
+        assert went == .Some(true) && w.code(3) == "" && w.told(3, "joined").len() == 1
+        // For somebody nobody spoke of there's nothing to forget.
+        assert ask(mut w, "demo", .Forget { call: "attic", person: "eve" }).status == 204
         (move w).end()
     }
 }

@@ -13,8 +13,11 @@ const MAX_BURST: u64 = 100
 const MESSAGE_NS: u64 = 50_000_000
 /// How often what has no moment of its own is looked at.
 const SWEEP_NS: u64 = 250_000_000
-/// How long after a removal its passes could still be good: their longest life, and the difference between two clocks.
-const REMEMBER_S: i64 = artery.passes.MAX_LIFE + artery.passes.SKEW
+/// How much newer than what the app said a pass can look, and still be from before. A server whose clock is ahead signs passes
+/// that are too soon now, and good later. One that's further ahead than this gets nobody in for so long that it's noticed.
+const STANDS_FOR_S: i64 = 600
+/// How long what the app said is remembered: until every pass that it counts against has run out.
+const REMEMBER_S: i64 = STANDS_FOR_S + artery.passes.MAX_LIFE
 
 /// How busy the thread may be, in thousandths, before nobody new is let in. One thread carries every call, so past its limit
 /// all of them suffer at once.
@@ -317,9 +320,8 @@ pub fn Core.heard(mut c: Core, socket: u64, text: str, now: Now) needs { blood_c
 /// What the app has said about somebody since their pass was signed: their rights now, or none if they were put out.
 fn Core.ruled(c: Core, pass: artery.passes.Pass) -> Option<artery.passes.Rights> {
     let .Some(r) = c.rulings.get_view_str(person_key(pass.app, pass.call, pass.person)) else { return .Some(pass.can) }
-    // Within the same second nobody can say which came first, so the app's ruling does.
-    if r.removed_at is .Some(at) { if pass.issued <= at { return .None } }
-    if r.can is .Some(can) { if pass.issued <= r.can_at { return .Some(can) } }
+    if r.removed_at is .Some(at) { if pass.issued <= at + STANDS_FOR_S { return .None } }
+    if r.can is .Some(can) { if pass.issued <= r.can_at + STANDS_FOR_S { return .Some(can) } }
     .Some(pass.can)
 }
 

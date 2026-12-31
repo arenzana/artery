@@ -64,7 +64,7 @@ const call = await join(await freshPass(), { renew: freshPass });
 ```
 
 If your server refuses, `renew` should throw. The call then ends for that person, which is right if they've been
-removed since.
+removed since. If they may come back, your server [says so to Artery](api.md#from-your-server) before it signs.
 
 ## Good manners in the page
 
