@@ -18,8 +18,25 @@ Open 7882 in the firewall, for UDP and TCP, and in your router if the machine is
 address: Artery sees only its own, which is no use to anyone outside. If the machine has IPv6 too, give both,
 as `203.0.113.7,2001:db8::7`. On a machine without IPv6, Artery won't start with an IPv6 address.
 
-Networks that block UDP often let only a few TCP ports out. If the machine has an address to spare where nothing else uses
-443, `MEDIA_TCP_PORT=443` gets through more of them. It can't share the port with your proxy.
+Networks that block UDP often let only a few TCP ports out, and 443 is one that nearly all do. Your proxy has it already, and
+the two can't share it, so this takes a second address on the machine:
+
+1. Have your proxy listen on the first address only, as `listen 203.0.113.7:443 ssl;` in nginx or `bind 203.0.113.7` in Caddy.
+   Most listen on every address unless they're told.
+2. Give Artery the second, for all of its media. With `compose.yaml`, in a file `.env` beside it:
+
+   ```sh
+   MEDIA_ADDRESSES=203.0.113.8
+   MEDIA_TCP_ON=203.0.113.8
+   MEDIA_TCP_PORT=443
+   ```
+
+   `MEDIA_TCP_ON` is only `compose.yaml`'s: the address on which Docker publishes the TCP port. If the machine is behind a router
+   that has the public addresses, it's the machine's own, and `MEDIA_ADDRESSES` stays the public one.
+3. Open 443 over TCP on that address, and 7882 over UDP. 7882 over TCP isn't used any more.
+
+Artery needs no more rights for it in Docker, which lets a container without root listen there. Outside Docker, Linux keeps ports
+below 1024 for root, so give the program `CAP_NET_BIND_SERVICE`.
 
 **Caddy**
 
