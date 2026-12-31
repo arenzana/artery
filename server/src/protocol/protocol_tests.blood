@@ -28,6 +28,9 @@ test "says what's wrong with the rest" {
         "\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"a b\",\"track\":\"\"}]", "\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"\",\"track\":\"\"}]", "\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"0123456789abcdefg\",\"track\":\"\"}]"
     ]
     for rest in offered { assert why("{\"type\":\"offer\",$rest}") != "good" }
+    // Each time would be another copy of everything in it.
+    assert why("{\"type\":\"offer\",\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"0\",\"track\":\"x\"},{\"mid\":\"1\",\"track\":\"\"},{\"mid\":\"2\",\"track\":\"x\"}]}") == "The same `track` is wanted twice"
+    assert why("{\"type\":\"offer\",\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"0\",\"track\":\"\"},{\"mid\":\"1\",\"track\":\"\"},{\"mid\":\"2\",\"track\":\"x\"}]}") == "good"
     let many = Vec.filled<str>(257, "{\"mid\":\"0\",\"track\":\"\"}")
     assert why("{\"type\":\"offer\",\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[${std.text.join(many, ",")}]}").contains("at most 256")
     assert why("x".repeat(MAX_MESSAGE + 1)) == "The message is too long"
