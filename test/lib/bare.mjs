@@ -49,3 +49,13 @@ async function joinOnce(artery, pass, first, headers) {
   }
   return bare;
 }
+
+/** An offer without a browser, whose sections are ["audio" or "video", "sendonly" or "recvonly"]. No media ever comes of it. */
+export function sdpOf(sections) {
+  const lines = ["v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=-", "t=0 0", `a=group:BUNDLE ${sections.map((_, i) => i).join(" ")}`];
+  for (const [i, [media, direction]] of sections.entries()) {
+    const [number, codec] = media === "audio" ? [111, "opus/48000/2"] : [96, "VP8/90000"];
+    lines.push(`m=${media} 9 UDP/TLS/RTP/SAVPF ${number}`, "c=IN IP4 0.0.0.0", "a=rtcp:9 IN IP4 0.0.0.0", "a=ice-ufrag:abcd", "a=ice-pwd:abcdefghijklmnopqrstuvwx", `a=fingerprint:sha-256 ${Array(32).fill("AB").join(":")}`, "a=setup:actpass", `a=mid:${i}`, `a=${direction}`, "a=rtcp-mux", `a=rtpmap:${number} ${codec}`);
+  }
+  return [...lines, ""].join("\r\n");
+}

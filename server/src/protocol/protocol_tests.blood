@@ -31,8 +31,8 @@ test "says what's wrong with the rest" {
     // Each time would be another copy of everything in it.
     assert why("{\"type\":\"offer\",\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"0\",\"track\":\"x\"},{\"mid\":\"1\",\"track\":\"\"},{\"mid\":\"2\",\"track\":\"x\"}]}") == "The same `track` is wanted twice"
     assert why("{\"type\":\"offer\",\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[{\"mid\":\"0\",\"track\":\"\"},{\"mid\":\"1\",\"track\":\"\"},{\"mid\":\"2\",\"track\":\"x\"}]}") == "good"
-    let many = Vec.filled<str>(257, "{\"mid\":\"0\",\"track\":\"\"}")
-    assert why("{\"type\":\"offer\",\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[${std.text.join(many, ",")}]}").contains("at most 256")
+    let many = Vec.filled<str>(MAX_WANTS + 1, "{\"mid\":\"0\",\"track\":\"\"}")
+    assert why("{\"type\":\"offer\",\"id\":1,\"sdp\":\"\",\"sends\":[],\"wants\":[${std.text.join(many, ",")}]}").contains("at most $MAX_WANTS")
     assert why("x".repeat(MAX_MESSAGE + 1)) == "The message is too long"
 }
 
@@ -40,7 +40,7 @@ test "what's sent is JSON whatever people are called" {
     for name in ["Maya", "\"},{\"", "\\", "\u{2028}🦤", "</script>"] {
         let seen = Seen { device: "d", person: name.clone(), name: .Some(name.clone()), data: .Some("{\"a\":[1]}"), keys: .Some("1~a"), tracks: [TrackSeen { id: "t", kind: "voice", muted: false }] }
         let whole = person_joined(seen)
-        for text in [whole.clone(), joined("d", "r", artery.passes.EVERYTHING, [seen]), refusal("c", name), track_ended(name, name), answer(1, name, [.Voice], [(.Camera, name.clone())])] { let _ = std.json.Value.parse(text)? }
+        for text in [whole.clone(), joined("d", "r", artery.passes.EVERYTHING, 25, [seen]), refusal("c", name), track_ended(name, name), answer(1, name, [.Voice], [(.Camera, name.clone())])] { let _ = std.json.Value.parse(text)? }
         let back = std.json.Value.parse(whole)?
         assert back.get("person")?.get("name")?.as_str() == .Some(name.clone()) && back.get("person")?.get("data")?.get("a")?.len() == 1
     }

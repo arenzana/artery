@@ -1,11 +1,12 @@
 /// What a browser and Artery say to each other over the WebSocket, as `docs/PROTOCOL.md` describes it.
 namespace artery.protocol
 
-/// The most bytes in one message. A session description of a full call is about half of it.
+/// The most bytes in one message. The longest offer of `artery.js`, of 128 sections in Chromium, takes about 200,000.
 pub const MAX_MESSAGE: u64 = 262_144
-/// The most things one person sends, and the most they receive at once.
+/// The most things one person sends, and the most they receive at once. Together they're the 256 sections that the library
+/// takes. Browsers can do less: Firefox bundles 128.
 pub const MAX_SENDS: u64 = 8
-pub const MAX_WANTS: u64 = 256
+pub const MAX_WANTS: u64 = 248
 /// The most keys that go out at once: one for each device in the largest call.
 pub const MAX_BOXES: u64 = 100
 /// The longest public keys of a browser, with what its app's server says of them, and the longest key locked for another.
@@ -238,10 +239,11 @@ pub fn Seen.text(s: Seen) -> str {
 /// Tells a browser to look for a way to us again, since what it sends comes from another address than before.
 pub const RESTART: str = "{\"type\":\"restart\"}"
 
-pub fn joined(device: str, resume: str, can: artery.passes.Rights, people: [Seen]) -> str {
+/// `most` is how many can be in the call, which tells a browser how many voices it has to keep room for.
+pub fn joined(device: str, resume: str, can: artery.passes.Rights, most: u64, people: [Seen]) -> str {
     let texts: Vec<str> = []
     for p in people { texts.push(p.text()) }
-    "{\"type\":\"joined\",\"device\":${q(device)},\"resume\":${q(resume)},\"can\":${std.json.encode(can.names())},\"people\":[${std.text.join(texts, ",")}]}"
+    "{\"type\":\"joined\",\"device\":${q(device)},\"resume\":${q(resume)},\"can\":${std.json.encode(can.names())},\"most\":$most,\"people\":[${std.text.join(texts, ",")}]}"
 }
 pub fn answer(id: u64, sdp: str, refused: [Kind], tracks: [(Kind, str)]) -> str {
     let no: Vec<str> = []

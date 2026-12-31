@@ -393,7 +393,7 @@ fn Core.join(mut c: Core, socket: u64, text: str, keys: Option<str>, now: Now) n
     c.counts.joins += 1
 
     let people = c.others(key, number)
-    c.say(.Some(socket), artery.protocol.joined(device, token, can, people))
+    c.say(.Some(socket), artery.protocol.joined(device, token, can, max_people, people))
     let seen = c.members[c.members.len() - 1].seen()
     c.tell(key, number, artery.protocol.person_joined(seen))
     if is_new { c.note(key, "call.began", .None, .None, now) }
@@ -423,7 +423,8 @@ fn Core.resume(mut c: Core, socket: u64, token: str) {
     c.members[at].lost_at = .None
     if c.sockets.get_cloned(socket) is .Some(s) { c.sockets.insert(socket, Socket { member: .Some(number), ..s }) }
     let people = c.others(c.members[at].call, number)
-    let text = artery.protocol.joined(c.members[at].device, token, c.members[at].can, people)
+    let most = c.setup.apps[c.members[at].pass.app].max_people
+    let text = artery.protocol.joined(c.members[at].device, token, c.members[at].can, most, people)
     c.say(.Some(socket), text)
     for b in c.members[at].boxes.clone() { c.say(.Some(socket), artery.protocol.key_sent(b.from, b.number, b.box)) }
 }

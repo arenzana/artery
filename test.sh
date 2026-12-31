@@ -57,6 +57,6 @@ together
 if docker info >/dev/null 2>&1; then
     beside image docker build -q -t artery-test .
     together
-    beside container node_test test/docker.test.mjs
+    beside container node_test test/docker.test.mjs test/compose.test.mjs
     together
 else echo "skipped container: Docker isn't running"; fi

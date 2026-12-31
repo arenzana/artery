@@ -24,6 +24,7 @@ Both are answered with who's here, not counting you:
   "device": "Q7bF1VLT71Bi",
   "resume": "mzu2hF4WjeKporDX1ntPciufHDl00ga0",
   "can": ["hear", "voice"],
+  "most": 25,
   "people": [
     { "device": "eoTX48bpa6RM", "id": "user-42", "name": "Maya", "data": { "avatar": "a.png" }, "keys": "1~…",
       "tracks": [{ "id": "k3VdP0sWq9aB", "kind": "voice", "muted": false }] }
@@ -33,6 +34,8 @@ Both are answered with who's here, not counting you:
 
 Each device is an entry of its own. Two with the same `id` are one person. `name` and `data` are left out if the pass
 had none.
+
+**`most`** is how many devices the call can have, yours included. Keep room for that many voices.
 
 **`resume`** gives back a place whose connection was lost, for 15 seconds. The token is a secret, and good only for that
 place. If the old WebSocket is still there, it's closed with 4002. The media connection isn't touched, and goes on if its
@@ -56,7 +59,9 @@ There's one `RTCPeerConnection`. The browser always offers, and Artery only answ
   longer in `wants` isn't sent to you.
 - **`sends`** names the section of each thing you send: `voice`, `camera`, `screen` or `screen-sound`, one of each.
 - **`wants`** names the section for each track you receive, each in one section only. An empty `track` is a section with nothing in it. When a track
-  ends, use its section for the next one. `size` is `large` unless you say `small` or `none`.
+  ends, use its section for the next one. `size` is `large` unless you say `small` or `none`. There can be 248
+  of them, and Firefox bundles only 128 sections, those you send in included. Artery can't use one outside the bundle, and answers it
+  as refused. A message has 256 KiB at most, so offer only the codecs below.
 - **Sections stay** in every later offer, in the same order, as RFC 8829 has it. One that a camera was sent in stays
   `sendonly` while it's off, or Artery forgets its streams, which browsers name only when they start.
 - **`id`** is any number of yours. The answer has the same one. Wait for it before you offer again.
