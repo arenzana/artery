@@ -246,6 +246,8 @@ export class Call extends EventTarget {
   readonly _refused = new Set<Kind>();
 
   #state: State = "connecting";
+  /** What happened before the page could listen, in order. */
+  #held: Event[] | undefined = [];
   #can: Right[] = [];
   readonly #people = new Map<string, RemotePerson>();
   #me = "";
@@ -297,7 +299,9 @@ export class Call extends EventTarget {
   }
 
   #emit<K extends keyof CallEvents>(type: K, detail: CallEvents[K]): void {
-    this.dispatchEvent(new CustomEvent(type, { detail }));
+    const event = new CustomEvent(type, { detail });
+    if (this.#held) this.#held.push(event);
+    else this.dispatchEvent(event);
   }
 
   #become(state: State): void {
@@ -348,6 +352,21 @@ export class Call extends EventTarget {
     addEventListener("pagehide", this.#onPageHide);
     addEventListener("online", this.#onOnline);
     await this._changed();
+  }
+
+  /**
+   * @internal Gives out what was held back, in a task of its own: whoever awaits `join`, at however many removes, goes on
+   * before that and can add listeners. A timer would wait for up to a second in a page that's hidden.
+   */
+  _release(): void {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      // What happens in a listener comes after what had already happened.
+      for (let event = this.#held?.shift(); event; event = this.#held?.shift()) this.dispatchEvent(event);
+      this.#held = undefined;
+    };
+    port2.postMessage(undefined);
   }
 
   /** @internal Fails with what ended the call, if it ended before anyone could listen for that. */
@@ -808,5 +827,6 @@ export async function join(pass: string, options: JoinOptions = {}): Promise<Cal
   const call = new Call(pass, options);
   await call._start();
   call._check();
+  call._release();
   return call;
 }
