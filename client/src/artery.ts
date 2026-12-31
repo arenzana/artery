@@ -223,7 +223,12 @@ export class Source {
     this._take(found, !track, this.#mutedMeanwhile ?? muted ?? false);
     // Whatever sound the last share had ends with it, also when this one has none.
     if (this.kind === "screen") this.call._screenSound._take(sound, true, this.#muted);
-    await this.call._changed();
+    try {
+      await this.call._changed();
+    } catch (error) {
+      if (turn === this.#turn) this._end();
+      throw error;
+    }
     if (turn !== this.#turn) throw this.#whyNot();
     if (this.call._refused.has(this.kind)) {
       this._end();
@@ -343,6 +348,8 @@ export class Call extends EventTarget {
   #turning: Promise<void> | undefined;
   #isKeyOld = false;
   #lastSeat = 0;
+  /** How many connections for media there have been, which is the number of this one. */
+  #peers = 0;
 
   /** @internal Use `join`. */
   constructor(private pass: string, private readonly options: JoinOptions) {
@@ -431,17 +438,19 @@ export class Call extends EventTarget {
 
   /** @internal */
   async _start(): Promise<void> {
-    if (this.options.encryption !== "transport") await this.#seal();
     try {
+      if (this.options.encryption !== "transport") await this.#seal();
       await this.#connect(await this.#joining());
+      this.#timers.push(setInterval(() => this.#watch(), 1000), setInterval(() => void this.#listen(), 200));
+      addEventListener("pagehide", this.#onPageHide);
+      addEventListener("online", this.#onOnline);
+      await this._changed();
     } catch (error) {
-      this.#sealing?.end();
-      throw error;
+      // Nobody gets a call that they could leave, so it's left here.
+      const why = this.#ending ?? error;
+      this.#finish("failed", String(error));
+      throw why;
     }
-    this.#timers.push(setInterval(() => this.#watch(), 1000), setInterval(() => void this.#listen(), 200));
-    addEventListener("pagehide", this.#onPageHide);
-    addEventListener("online", this.#onOnline);
-    await this._changed();
   }
 
   /**
@@ -472,6 +481,11 @@ export class Call extends EventTarget {
     this.#sealing = await Sealing.start(place, this.options.vouch?.keys).catch((error: unknown) => {
       throw new ArteryError("encryption-unsupported", `This browser can't encrypt the call end to end: ${error instanceof Error ? error.message : String(error)}`);
     });
+    // Nobody would hear anything any more, and nothing would say so. A connection that was closed ends its own part, too.
+    this.#sealing.onbroken = (message, peer) => {
+      if (peer !== undefined && (peer !== this.#peers || !this.#peer || this.#peer.connectionState === "closed")) return;
+      this.#finish("encryption-failed", `The encryption stopped working: ${message}`);
+    };
   }
 
   /** The first message, with our public keys, and what your server says of them. */
@@ -487,6 +501,8 @@ export class Call extends EventTarget {
   /** Opens the WebSocket, says the first thing, and waits until it's been let in. */
   #connect(first: { type: "join"; pass: string; keys?: string } | { type: "resume"; token: string }): Promise<void> {
     return new Promise((done, fail) => {
+      // Whatever came before this may have taken a while, and the call been left meanwhile.
+      if (this.#isOver()) return fail(this.#ending);
       const socket = new WebSocket(this.#address);
       this.#socket = socket;
       let isIn = false;
@@ -505,7 +521,7 @@ export class Call extends EventTarget {
         const sealing = this.#sealing;
         if (!sealing) return take(message);
         this.#inbox = this.#inbox.then(async () => {
-          const vetted = this.#socket === socket ? await this.#vet(message, sealing) : undefined;
+          const vetted = this.#socket === socket ? await this.#vet(message, sealing, () => this.#socket === socket) : undefined;
           if (vetted && this.#socket === socket) take(vetted);
         }).catch((error: unknown) => {
           if (this.#state !== "ended") this.#finish("encryption-failed", `The keys couldn't be looked at: ${String(error)}`);
@@ -530,19 +546,21 @@ export class Call extends EventTarget {
   }
 
   /** Looks at the keys in a message, and lets through only what's about people whose keys are good. */
-  async #vet(message: FromServer, sealing: Sealing): Promise<FromServer | undefined> {
+  async #vet(message: FromServer, sealing: Sealing, isCurrent: () => boolean): Promise<FromServer | undefined> {
     switch (message.type) {
       case "joined": {
-        const here = new Set(message.people.map((seen) => seen.device));
-        for (const person of this.#people.values()) for (const device of person.devices) if (!here.has(device)) await sealing.ask({ do: "forget", device });
+        // Also those who were met over a connection that broke before `people` had them.
+        await sealing.ask({ do: "keep", devices: message.people.map((seen) => seen.device) });
         this.#refused.clear();
         const people: Seen[] = [];
         for (const seen of message.people) if (await this.#isGood(seen, sealing)) people.push(seen);
+        // The next connection says anew who's here, and only they get a key.
+        if (!isCurrent()) return undefined;
         await this.#newCompany(sealing);
         return { ...message, people };
       }
       case "join":
-        if (!(await this.#isGood(message.person, sealing))) return undefined;
+        if (!(await this.#isGood(message.person, sealing)) || !isCurrent()) return undefined;
         await this.#newCompany(sealing);
         return message;
       case "leave":
@@ -655,7 +673,7 @@ export class Call extends EventTarget {
         break;
       case "track":
         this.#add(message.device, message.track);
-        void this._changed();
+        this.#catchUp();
         break;
       case "untrack": {
         const track = this.#find(message.track);
@@ -671,10 +689,10 @@ export class Call extends EventTarget {
       }
       case "restart":
         this.#restarts = true;
-        return void this._changed();
+        return this.#catchUp();
       case "can":
         this.#setRights(message.can);
-        void this._changed();
+        this.#catchUp();
         break;
       case "error":
         // Whatever comes after we were let in is the end.
@@ -756,6 +774,11 @@ export class Call extends EventTarget {
     return this.#exchange;
   }
 
+  /** The same, when nobody waits for it. What can't be brought in line would only stay silent, so that's the end. */
+  #catchUp(): void {
+    this._changed().catch((error: unknown) => this.#finish("failed", `The connection couldn't be changed: ${String(error)}`));
+  }
+
   async #exchangeAll(): Promise<void> {
     // Let whatever else is happening now be part of the same exchange.
     await Promise.resolve();
@@ -763,13 +786,22 @@ export class Call extends EventTarget {
       this.#isStale = false;
       // Without a connection nothing can be exchanged. Coming back does it all again.
       if (this.#socket?.readyState !== WebSocket.OPEN || this.#isReconnecting) return;
-      if (!(await this.#exchangeOnce())) return;
+      const peer = this.#peer ?? this.#openPeer();
+      try {
+        if (!(await this.#exchangeOnce(peer))) return;
+      } catch (error) {
+        // One that was closed meanwhile fails at whatever it was doing.
+        if (this.#peer !== peer || this.#isOver()) return;
+        throw error;
+      }
     }
   }
 
   #openPeer(): RTCPeerConnection {
     const peer = new RTCPeerConnection({ bundlePolicy: "max-bundle", rtcpMuxPolicy: "require" });
     this.#peer = peer;
+    this.#peers++;
+    for (const seat of this.#seats) this.#sealing?.left(seat.number);
     this.#seats = [];
     this.#senders.clear();
     this.#sent = {};
@@ -780,7 +812,7 @@ export class Call extends EventTarget {
       if (peer.connectionState === "disconnected" || peer.connectionState === "failed") {
         if (this.#state === "connected") this.#become("reconnecting");
         this.#restarts = true;
-        void this._changed();
+        this.#catchUp();
       }
     };
     return peer;
@@ -793,8 +825,7 @@ export class Call extends EventTarget {
   }
 
   /** One offer and its answer. False when the connection went meanwhile. */
-  async #exchangeOnce(): Promise<boolean> {
-    const peer = this.#peer ?? this.#openPeer();
+  async #exchangeOnce(peer: RTCPeerConnection): Promise<boolean> {
     // What we send.
     const outgoing = this.#outgoing();
     for (const { kind, track } of outgoing) {
@@ -806,7 +837,7 @@ export class Call extends EventTarget {
         // A screen is mostly text, which has to be sharp more than smooth.
         if (kind === "screen" && !track.contentHint) track.contentHint = "detail";
         const made = peer.addTransceiver(track, { direction: "sendonly", ...(sendEncodings && { sendEncodings }) });
-        this.#sealing?.lock(made.sender, kind);
+        this.#sealing?.lock(made.sender, kind, this.#peers);
         this.#senders.set(kind, made);
       }
     }
@@ -874,7 +905,7 @@ export class Call extends EventTarget {
 
   #newSeat(peer: RTCPeerConnection, media: "audio" | "video"): Seat {
     const seat: Seat = { number: ++this.#lastSeat, transceiver: peer.addTransceiver(media, { direction: "recvonly" }), track: undefined };
-    this.#sealing?.open(seat.transceiver.receiver, seat.number);
+    this.#sealing?.open(seat.transceiver.receiver, seat.number, this.#peers);
     this.#seats.push(seat);
     return seat;
   }
@@ -922,7 +953,7 @@ export class Call extends EventTarget {
     if (this.#tryingSince !== undefined && performance.now() - this.#tryingSince > MEDIA_WITHIN) {
       this.#tryingSince = undefined;
       this.#restarts = true;
-      void this._changed();
+      this.#catchUp();
     }
   }
 
@@ -978,7 +1009,7 @@ export class Call extends EventTarget {
         this.#isReconnecting = false;
         if (this.#peer?.connectionState !== "connected") this.#restarts = this.#peer !== undefined;
         else this.#become("connected");
-        return void this._changed();
+        return this.#catchUp();
       } catch (error) {
         const known = error instanceof ArteryError ? error : new ArteryError("not-renewed", error instanceof Error ? error.message : "The pass couldn't be renewed");
         const isWaiting = PASSING.has(known.code);
@@ -1007,7 +1038,7 @@ export class Call extends EventTarget {
     try {
       await this.#connect(await this.#joining());
     } catch (error) {
-      if (!(error instanceof ArteryError) || !STALE.has(error.code) || !this.options.renew) throw error;
+      if (!(error instanceof ArteryError) || !STALE.has(error.code) || !this.options.renew || this.#isOver()) throw error;
       this.pass = await this.options.renew();
       await this.#connect(await this.#joining());
     }

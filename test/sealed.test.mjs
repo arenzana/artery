@@ -341,6 +341,107 @@ test("a new key that can't be made ends the call, rather than going on with the 
   await maya.context().close();
 });
 
+/** Keeps hold of the workers that a page starts, and puts `code` before theirs. */
+const withWorker = (code = "") => (it) => it.addInitScript((code) => {
+  const Real = window.Blob;
+  window.Blob = function (parts, options) { return new Real([code, ...parts], options); };
+  const Work = window.Worker;
+  window.workers = [];
+  window.Worker = class extends Work {
+    constructor(...given) { super(...given); this.isEnded = false; window.workers.push(this); }
+    terminate() { this.isEnded = true; super.terminate(); }
+  };
+}, code);
+
+for (const kind of KINDS) {
+  test(`a worker or a way through it that breaks in ${kind} ends the call, and one that's only closed doesn't`, async () => {
+    const ways = {
+      "an error in it": "addEventListener('message', ({ data }) => { if (data === 'break') setTimeout(() => { throw new Error('broken'); }); });",
+      "a way through it": "{ let isBroken = false; addEventListener('message', ({ data }) => { if (data === 'break') isBroken = true; }); const real = TransformStreamDefaultController.prototype.enqueue; TransformStreamDefaultController.prototype.enqueue = function (it) { if (isBroken) throw new Error('broken'); return real.call(this, it); }; }",
+    };
+    const friend = await openPage(open.chromium, pages);
+    await enter(friend, `broken ${kind}`, "friend", { frequency: 1100 });
+    for (const [name, code] of Object.entries(ways)) {
+      const maya = await openPage(open[kind], pages, { prepare: withWorker(code) });
+      await enter(maya, `broken ${kind}`, "maya", { frequency: 700 });
+      await hears(maya, { friend: 1100 });
+      // Things that end as they should aren't failures.
+      await maya.evaluate(() => window.call.voice.off());
+      await maya.evaluate(() => window.speak(800));
+      await hears(friend, { maya: 800 });
+      assert.deepEqual(await events(maya, "end"), []);
+      await maya.evaluate(() => window.workers[0].postMessage("break"));
+      assert.equal((await until(`${name}: the end`, async () => (await events(maya, "end"))[0], 5000)).code, "encryption-failed", name);
+      assert.ok(await maya.evaluate(() => window.workers[0].isEnded));
+      await maya.context().close();
+      await until("gone", async () => (await friend.evaluate(() => window.call.people.length)) === 0);
+    }
+    await friend.context().close();
+  });
+}
+
+/** An Artery whose places are always gone when somebody comes back, so that everything starts over. `cut` breaks the connection. */
+const forgetful = (sockets) => (page) => page.routeWebSocket(/\/v1\//, (near) => {
+  const far = near.connectToServer();
+  near.onMessage((data) => far.send(data.startsWith('{"type":"resume"') ? '{"type":"resume","token":"gone"}' : data));
+  sockets.push({ cut: () => { near.close({ code: 3001 }); far.close({ code: 1000 }); } });
+});
+
+test("what the worker keeps doesn't grow with each new connection", async () => {
+  const sockets = [];
+  const maya = await openPage(open.chromium, pages, { prepare: forgetful(sockets) });
+  await enter(maya, "keeps", "maya", { frequency: 700 });
+  const friend = await openPage(open.webkit, pages);
+  await enter(friend, "keeps", "friend", { frequency: 1100 });
+  await friend.evaluate(() => window.film("rgb(200 0 0)"));
+  await hears(maya, { friend: 1100 });
+  await until("both", () => maya.evaluate(() => window.call.people[0]?.tracks.length === 2));
+  const kept = () => maya.evaluate(async () => { const { seats, pictures } = await window.call._counts(); return { seats, pictures }; });
+  const before = await kept();
+  for (let i = 0; i < 4; i++) {
+    const peers = await maya.evaluate(() => window.peers.length);
+    sockets.at(-1).cut();
+    await until("another connection", async () => (await maya.evaluate(() => window.peers.length)) > peers);
+    await until("connected", async () => (await maya.evaluate(() => window.call.state)) === "connected" && (await maya.evaluate(() => window.call.people[0]?.tracks.length === 2)));
+  }
+  await hears(maya, { friend: 1100 });
+  assert.deepEqual(await kept(), before);
+  await leaveAll([maya, friend]);
+});
+
+test("somebody who was met over a connection that broke, and was gone after it, gets no keys", async () => {
+  // Artery says who's here, and the connection breaks while the page still looks at their keys. By the next one they've left.
+  const ghost = await announced({ app: "demo", call: "ghosts", person: "ghost" });
+  const locked = [];
+  let connections = 0;
+  const haunted = (page) => page.routeWebSocket(/\/v1\//, (near) => {
+    const far = near.connectToServer();
+    const isFirst = connections++ === 0;
+    near.onMessage((data) => {
+      const message = JSON.parse(data);
+      if (message.type === "keys") locked.push(...message.boxes.map((box) => box.to));
+      far.send(data);
+    });
+    far.onMessage((data) => {
+      near.send(data);
+      if (!isFirst || JSON.parse(data).type !== "answer") return;
+      near.send(JSON.stringify({ type: "join", person: { device: "ghost", id: "ghost", keys: ghost, tracks: [] } }));
+      near.close({ code: 3001 });
+      far.close({ code: 3001 });
+    });
+  });
+  const maya = await openPage(open.chromium, pages, { prepare: haunted });
+  await enter(maya, "ghosts", "maya", { frequency: 700 });
+  const friend = await openPage(open.webkit, pages);
+  await enter(friend, "ghosts", "friend");
+  await until("back", async () => connections > 1 && (await maya.evaluate(() => window.call.state)) === "connected");
+  await hears(friend, { maya: 700 });
+  const same = await until("the same code", async () => (await code(maya)) === (await code(friend)));
+  assert.ok(same);
+  assert.ok(locked.length > 0 && !locked.includes("ghost"), locked.join());
+  await leaveAll([maya, friend]);
+});
+
 test("one with the encryption and one without don't end up in the same call", async () => {
   const attempt = (page, call, options) => page.evaluate(([pass, options]) => window.enter(pass, options).then(() => "joined", (error) => error.code), [pass(call, "leo"), options]);
   for (const [call, first, second] of [["sealed first", {}, { encryption: "transport" }], ["plain first", { encryption: "transport" }, {}]]) {

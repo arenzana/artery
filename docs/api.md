@@ -94,8 +94,8 @@ The call tells you of these events, with what's in brackets in `detail`. They wa
 | `end` (`code`, `message`) | it's over for you, and why |
 
 What goes wrong is an `ArteryError` with a `code`: `not-allowed`, `cancelled`, `nothing-found` and `ended` (the call is over) from `on`, `unreachable`,
-`encryption-unsupported` and `bad-option` from `join`, `encryption-failed` in `end` if a new key couldn't be made, and the
-[refusals](PROTOCOL.md#refusals) of the server.
+`encryption-unsupported` and `bad-option` from `join`, `encryption-failed` in `end` if a new key couldn't be made or the encryption stopped working,
+`failed` if the connection couldn't be changed, and the [refusals](PROTOCOL.md#refusals) of the server.
 
 A dropped network reconnects by itself, and people in the call see no one leave for the first 15 seconds.
 
