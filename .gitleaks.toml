@@ -1,8 +1,8 @@
-# gitleaks' own rules, but for keys that tests make up. Anything outside a test is a finding.
+# gitleaks' own rules, but for keys that tests make up, and those of published examples. Anything outside a test is a finding.
 [extend]
 useDefault = true
 
 [[allowlists]]
-description = "Keys that tests make up"
+description = "Keys that tests make up, and those of published examples"
 targetRules = ["generic-api-key", "jwt"]
-paths = ['''_tests\.blood$''', '''^test/.*\.mjs$''']
+paths = ['''_tests\.blood$''', '''^test/.*\.mjs$''', '''^test/vectors/.*\.json$''']
