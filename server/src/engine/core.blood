@@ -101,6 +101,8 @@ struct Track {
     transceiver: u64
     targets: Vec<Target>
     layers: Vec<Layer> = []
+    /// Whether the others know of it, since only then do they hear of its end.
+    is_known: bool = false
 }
 
 fn Layer.is_alive(l: Layer, now: u64) -> bool { if l.seen is .Some(at) { now < at + ALIVE_NS } else { false } }
@@ -374,7 +376,11 @@ fn Core.join(mut c: Core, socket: u64, text: str, keys: Option<str>, now: Now) n
     }
     c.last = number
     let is_new = !c.calls.contains_str(key)
-    if is_new { c.calls.insert(key.clone(), Call { app: pass.app, id: pass.call.clone(), began: now.millis(), members: [], count: 0, is_sealed: keys.is_some() }) }
+    if is_new {
+        // An app tells a call from an earlier one of the same id by when it began, and one can follow the other at once.
+        c.last_began = std.num.max(now.millis(), c.last_began + 1)
+        c.calls.insert(key.clone(), Call { app: pass.app, id: pass.call.clone(), began: c.last_began, members: [], count: 0, is_sealed: keys.is_some() })
+    }
     if c.calls.index_of_str_opt(key) is .Some(at) { c.calls.with_value_mut(at) { mut call => call.members.push(number) } }
     c.places.insert(number, c.members.len())
     c.members.push(Member {
@@ -661,6 +667,7 @@ fn Core.offer(mut c: Core, socket: u64, number: u64, id: u64, sdp: str, sends: V
         let .Some(t) = c.members[at].tracks.find_index({ t => t.number == n }) else { continue }
         let (seen, kind) = (seen_track(c.members[at].tracks[t]), c.members[at].tracks[t].kind.name())
         let (device, person) = (c.members[at].device.clone(), c.members[at].pass.person.clone())
+        c.members[at].tracks[t].is_known = true
         c.tell(call, number, artery.protocol.track_began(device, seen))
         c.note(call, "track.began", .Some(person), .Some(kind), now)
     }
@@ -673,6 +680,8 @@ fn Core.end_track(mut c: Core, number: u64, track: u64, now: Now) {
     let .Some(gone) = c.members[at].tracks.try_remove(t) else { return }
     let (call, device, person) = (c.members[at].call.clone(), c.members[at].device.clone(), c.members[at].pass.person.clone())
     for m in mut c.members { for s in mut m.seats { if s.track == .Some(track) { s.track = .None; s.pause() } } }
+    // An offer can turn out to be wrong after its tracks were taken in.
+    if !gone.is_known { return }
     c.tell(call, number, artery.protocol.track_ended(device, gone.id))
     c.note(call, "track.ended", .Some(person), .Some(gone.kind.name()), now)
 }

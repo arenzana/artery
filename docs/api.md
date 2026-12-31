@@ -160,7 +160,7 @@ If an app has an address for them, Artery posts what happens there, signed as
 ```
 
 The types are `call.began`, `call.ended`, `person.joined`, `person.left`, `track.began` and `track.ended`. `count` goes up
-by one within each call, and `began` tells a call from an earlier one of the same id. A person joins with their first
+by one within each call, and `began` tells a call from an earlier one of the same id, as no two calls have the same. A person joins with their first
 device and leaves with their last.
 
 One that isn't answered with a 2xx within 5 seconds is sent again, up to 8 times over an hour. They wait in memory: **a

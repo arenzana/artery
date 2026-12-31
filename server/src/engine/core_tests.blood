@@ -944,6 +944,40 @@ test "a viewer gets the size they ask for, from a whole picture on, and the othe
     }
 }
 
+test "a track that never began never ends, for the others or for the app" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(5, 2)?
+        let went: Option<bool> = try {
+            for person in ["maya", "leo"] { let _ = w.show(signed("demo", "kitchen", person, "", w)?)? }
+            w.offer_picture(0, ["big", "tiny"], "")?
+            true
+        }
+        assert went == .Some(true) && w.code(0) == "bad-offer" && w.told(1, "leave").len() == 1
+        assert w.told(1, "track").is_empty() && w.told(1, "untrack").is_empty()
+        assert !w.core.happened.any({ h => h.what.starts_with("track.") })
+        (move w).end()
+    }
+}
+
+test "a call that begins in the same moment as the one before ended isn't taken for it" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = new_world(5, 2)?
+        let went: Option<bool> = try {
+            for _ in 0..3 {
+                let at = w.show(signed("demo", "kitchen", "maya", "", w)?)?
+                w.say(at, "{\"type\":\"leave\"}")
+            }
+            true
+        }
+        let began: Vec<i64> = []
+        for h in w.core.happened { if h.what == "call.began" { began.push(h.began) } }
+        assert went == .Some(true) && began.len() == 3 && began[0] < began[1] && began[1] < began[2] && began[2] - began[0] < 10
+        // What ended has the number of what began.
+        for h in w.core.happened { assert began.contains(h.began) }
+        (move w).end()
+    }
+}
+
 test "a camera in sizes of other names is refused" {
     provide { blood_crypto.Native, std.sys.Host } {
         for list in ["a b", "s l m", "s x"] {
