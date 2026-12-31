@@ -1,0 +1,215 @@
+/// Budgets, by themselves and in whole calls: what's over one is dropped, nobody else notices, and no browser gets near one.
+namespace artery.engine
+
+test "what the busiest browser was seen to send is never cut, however long it goes on" {
+    let b = Budget {}
+    let now = 100 * SECOND
+    // A camera and a screen of noise in Chromium without any limit: 1539 datagrams and 1.8 MB in its worst second, up to 60
+    // in a hundredth of one. Here every second is that one.
+    for _ in 0..30 {
+        for tick in 0..26u64 { for _ in 0..60 { assert b.takes(.Media, 1160, now + tick * 38 * MS) } }
+        for n in 0..65u64 { assert b.takes(.Report, 100, now + n * 15 * MS) }
+        for n in 0..10u64 { assert b.takes(.Other, 100, now + n * 100 * MS) }
+        now += SECOND
+    }
+}
+
+test "somebody who sends without end is cut to their budget, in packets and in bytes" {
+    for (bytes, most) in [(60u64, 6000u64 + 20_000), (1400, (7_500_000u64 + 25_000_000) / 1400)] {
+        let b = Budget {}
+        let went: u64 = 0
+        for n in 0..300_000u64 { if b.takes(.Media, bytes, 100 * SECOND + n * SECOND / 30_000) { went += 1 } }
+        assert went <= most + 1 && went + 10 >= most
+    }
+}
+
+/// Something that looks like media from a browser, as far as its first bytes go.
+fn World.pretend(mut w: World, i: u64, ssrc: u32) needs { blood_crypto.Native } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes([0x80, 111, 0, 1, 0, 0, 0, 1])
+    bytes.push_u32_be(ssrc)
+    bytes.push_bytes(b"not encrypted as it should be")
+    let now = w.now()
+    let _ = w.core.packet(w.browsers[i].address, bytes, now)
+}
+
+test "a member's flood is dropped, and the others talk on" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        for _ in 0..9000 { w.pretend(0, 77) }
+        let cut = w.core.counts.excess
+        w.speak(0, 500, b"over it")
+        w.speak(1, 500, b"undisturbed")
+        assert cut >= 2900 && cut <= 3100
+        assert !heard(w, 1, b"over it") && heard(w, 0, b"undisturbed")
+        // It's no punishment: what comes at an honest pace after that is heard.
+        w.at += SECOND
+        w.speak(0, 501, b"calm again")
+        assert heard(w, 1, b"calm again")
+        (move w).end()
+    }
+}
+
+/// A camera from Maya to Leo, who sees it.
+fn watching() -> World needs { blood_crypto.Native, std.sys.Random } fails { std.sys.IoError, blood_crypto.CryptoError, std.Malformed } {
+    let w = new_world(3, 2)?
+    let _: Option<bool> = try {
+        for person in ["maya", "leo"] { let _ = w.show(signed("demo", "kitchen", person, "", w)?)? }
+        w.offer_picture(0, [""], "")?
+        let v = std.json.Value.parse(w.told(0, "answer")[0])?
+        let id = if v.get_view("tracks") is .Some(t) && t.get_view("camera") is .Some(c) { c.as_str() ?? "" } else { "" }
+        w.offer_picture(1, [], id)?
+        w.pass(2)
+        w.show_picture(0, 1, 'a', true)
+        true
+    }
+    move w
+}
+
+/// What Leo's receiver asks for, by its own number, and how many packets come of it.
+fn World.ask_again(mut w: World, sender: u32, sequences: Vec<u16>) -> u64 needs { blood_crypto.Native } {
+    let lane = if w.core.members[1].seats[0].lane is .Some(l) { l.ssrc } else { return 0 }
+    w.browsers[1].connection.write_rtcp([.Nack(rtcp.Nack.of_sequences(sender, lane, sequences))], w.at) ?? ()
+    let now = w.now()
+    for p in w.browsers[1].outgoing(now.mono) { let _ = w.core.packet(w.browsers[1].address, p, now) }
+    std.mem.take(mut w.core.out).len()
+}
+
+/// The numbers under which Leo got his last packets.
+fn World.sent_numbers(w: World, count: u64) -> Vec<u16> {
+    let last = w.core.members[1].seats[0].numbers.sequence
+    [last.wrapping_sub(n.to_u16()) for n in 0..count]
+}
+
+test "whoever has packets sent again without end is cut to their budget" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = watching()?
+        for n in 0..900u64 { w.show_picture(0, (2 + n).to_u16(), 'b', false) }
+        let wanted = w.sent_numbers(900)
+        // A network that was gone for a moment costs this much, and all of it comes.
+        assert w.ask_again(9, wanted) == 900
+        let again: u64 = 0
+        for _ in 0..100 { w.at += 20 * MS; again += w.ask_again(9, wanted) }
+        // 10,000 at once and 2000 a second for two seconds, and the last one that went over.
+        assert again > 9000 && again <= 14_000 + 900
+        assert w.core.counts.excess > 0
+        (move w).end()
+    }
+}
+
+test "somebody can wish for whole pictures only so often" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = watching()?
+        let lane = if w.core.members[1].seats[0].lane is .Some(l) { l.ssrc } else { 0 }
+        let one = rtcp.FirEntry { ssrc: lane, sequence_number: 1 }
+        let now = w.now()
+        for (times, may) in [(4u64, true), (40, false)] {
+            for _ in 0..times { w.browsers[1].connection.write_rtcp([.FullIntraRequest(rtcp.FullIntraRequest { sender_ssrc: 9, media_ssrc: 0, entries: Vec.filled(20, one) })], w.at) ?? () }
+            for p in w.browsers[1].outgoing(now.mono) { let _ = w.core.packet(w.browsers[1].address, p, now) }
+            assert w.core.members[1].budget.wishes.has(WISH_NS, WISH_DEPTH_NS, now.mono) == may
+        }
+        (move w).end()
+    }
+}
+
+test "reports from ever more senders use up no memory, and those who were known still count" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = watching()?
+        for n in 0..20u64 { w.show_picture(0, (2 + n).to_u16(), 'b', false) }
+        let wanted = w.sent_numbers(1)
+        assert w.ask_again(1, wanted) == 1
+        for n in 0..1100u64 {
+            w.browsers[1].connection.write_rtcp([.ReceiverReport(rtcp.ReceiverReport { ssrc: 1000 + n.to_u32(), reports: [] })], w.at) ?? ()
+        }
+        let now = w.now()
+        for p in w.browsers[1].outgoing(now.mono) { let _ = w.core.packet(w.browsers[1].address, p, now) }
+        w.at += SECOND
+        assert w.ask_again(999_999, wanted) == 0
+        assert w.ask_again(1, wanted) == 1
+        (move w).end()
+    }
+}
+
+test "media from ever more streams uses up no memory, and what was there goes on" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        for (streams, is_seen) in [(100u64, true), (1100, false)] {
+            let w = watching()?
+            for n in 0..streams { w.pretend(0, 5000 + n.to_u32()) }
+            w.show_picture(0, 40, 'c', true)
+            assert w.saw('c')
+            // A stream that nobody has seen yet: the same camera in another section.
+            let went: Option<bool> = try { w.offer_picture(0, [""], "")?; true }
+            assert went == .Some(true) && w.told(0, "answer").len() == 2
+            let known = w.browsers[0].connection.transceivers().len() - 1
+            let bound = try w.browsers[0].connection.binding(known, 0)
+            if bound is .Ok(b) {
+                let packet = rtp.Packet { header: rtp.Header { payload_type: b.format.payload_type, sequence_number: 9, timestamp: 9, ssrc: b.ssrc, marker: true }, payload: [0x10, 0, 'd'] }
+                let one = media_pipeline.track.PacketBuffer.new()
+                media_pipeline.track.TrackWriter.write_rtp(mut one, 0, packet, w.at) ?? ()
+                w.browsers[0].connection.write_packets(one, w.at) ?? ()
+            }
+            let before = w.core.members[0].tracks[0].layers[0].seen
+            w.at += SECOND
+            w.settle()
+            assert (w.core.members[0].tracks[0].layers[0].seen != before) == is_seen
+            (move w).end()
+        }
+    }
+}
+
+/// A check of a path, as somebody would sign it who knows these names.
+fn check_for(user: str, password: str, number: u64) -> Vec<u8> needs { blood_crypto.Native } {
+    let message = stun.Message.new(stun.MessageType { method: stun.METHOD_BINDING, class: .Request }, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, (number / 256).to_u8(), (number % 256).to_u8()])
+    message.add_text(stun.ATTR_USERNAME, user) ?? ()
+    message.add_integrity(std.bytes.of_str(password)) ?? ()
+    message.into_vec()
+}
+
+test "a name from before a search for a new way leads nowhere once the new way is found" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let first = w.core.links[0].ufrag.clone()
+        let names: Vec<str> = [move first]
+        for _ in 0..3 {
+            let went: Option<bool> = try {
+                let offer = w.browsers[0].connection.create_offer(webrtc_peer.OfferOptions { ice_restart: true }, blood_crypto.random_bytes(ice.RANDOM_BYTES)?)?
+                w.browsers[0].connection.set_local_description(offer, w.at)?
+                w.browsers[0].offers += 1
+                w.say(0, "{\"type\":\"offer\",\"id\":${w.browsers[0].offers},\"sdp\":${std.json.encode(offer.sdp)},\"sends\":[],\"wants\":[]}")
+                let all = w.told(0, "answer")
+                let v = std.json.Value.parse(all[all.len() - 1])?
+                if v.get_view("sdp") is .Some(sdp) { w.browsers[0].connection.set_remote_description(jsep.SessionDescription { kind: .Answer, sdp: sdp.as_str() ?? "" }, w.at)? }
+                true
+            }
+            assert went == .Some(true)
+            w.pass(2)
+            names.push(w.core.links[0].ufrag.clone())
+        }
+        for i in 0..names.len() {
+            let found = w.core.router.receivers(server_address(), check_for("${names[i]}:abcd", "x", i))
+            assert found.len() == (if i == names.len() - 1 { 1 } else { 0 })
+        }
+        (move w).end()
+    }
+}
+
+test "a member can have Artery knock on a few addresses, and not on a crowd of them" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        let password = ""
+        for line in w.field(0, "answer", "sdp").lines() { if line.starts_with("a=ice-pwd:") { password = line["a=ice-pwd:".len()..].trim().clone() } }
+        // As the browser's own checks have it: our name, and then its own.
+        let theirs = w.browsers[0].agent.credentials().ufrag.clone()
+        let knocked: Vec<std.sys.SocketAddr> = []
+        for n in 0..90u64 {
+            let from = std.sys.SocketAddr.parse("198.51.100.${n + 1}:4000") ?? server_address()
+            let now = w.now()
+            let _ = w.core.packet(from, check_for("${w.core.links[0].ufrag}:$theirs", password, n), now)
+            for s in std.mem.take(mut w.core.out) { if !knocked.contains(s.to) { knocked.push(s.to) } }
+        }
+        assert knocked.len() >= 15 && knocked.len() <= 20
+        w.speak(0, 700, b"still here")
+        assert heard(w, 1, b"still here")
+        (move w).end()
+    }
+}

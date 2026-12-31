@@ -138,6 +138,7 @@ struct Member {
     /// are kept for when they come back, as nobody knows what a dying connection still brought them.
     keys: Option<str>
     boxes: Vec<Boxed>
+    budget: Budget = Budget {}
 }
 
 struct Boxed { from: str, number: u64, box: str }
@@ -156,7 +157,7 @@ struct Ruling { until: i64, removed_at: Option<i64>, can: Option<artery.passes.R
 struct Unheard { number: u64, heard: Vec<artery.media.Heard> }
 
 /// Counts since the start, for `/metrics`.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Counts {
     pub packets_in: u64 = 0
     pub bytes_in: u64 = 0
@@ -166,6 +167,8 @@ pub struct Counts {
     pub unsent: u64 = 0
     /// Datagrams that belong to nobody here.
     pub strangers: u64 = 0
+    /// Datagrams of members who sent more than anyone needs to.
+    pub excess: u64 = 0
     pub joins: u64 = 0
     pub refusals: u64 = 0
 }
@@ -294,6 +297,9 @@ fn Core.is_too_much(mut c: Core, socket: u64, now: Now) -> bool {
 }
 
 const TOO_FAST: artery.protocol.Bad = artery.protocol.Bad { why: "That was too many messages at once" }
+
+/// Whether a browser has shown a pass, or the token of its place.
+pub fn Core.is_in(c: Core, socket: u64) -> bool { if c.sockets.get_cloned(socket) is .Some(s) { s.member is .Some(_) } else { false } }
 
 /// Takes a message of a browser's, which can be any text.
 pub fn Core.heard(mut c: Core, socket: u64, text: str, now: Now) needs { blood_crypto.Native } {
@@ -453,6 +459,8 @@ fn Core.settle(mut c: Core, at: u64) {
     let number = c.members[at].number
     c.links[at].renamed = false
     c.router.register(c.links[at].ufrag, number)
+    // Without this, each search for a new way would leave a name behind for as long as the server runs.
+    for old in std.mem.take(mut c.links[at].retired) { c.router.forget(old) }
 }
 
 /// Passes on what a link had to say.
@@ -548,6 +556,8 @@ fn Core.sender_of(c: Core, track: u64) -> Option<(u64, u64)> {
 /// Asks whoever sends a stream for a whole picture, on behalf of somebody who can't go on without.
 fn Core.want_picture(mut c: Core, number: u64, ssrc: u32, now: Now) needs { blood_crypto.Native } {
     let .Some(at) = c.places.get_cloned(number) else { return }
+    // One report can hold a hundred of these, and each has to be looked up.
+    if !c.members[at].budget.wishes.pays(WISH_NS, WISH_DEPTH_NS, now.mono) { return }
     let .Some(s) = c.members[at].seats.find_index({ s => if s.lane is .Some(lane) { lane.ssrc == ssrc } else { false } }) else { return }
     let .Some(track) = c.members[at].seats[s].track else { return }
     let .Some((from, t)) = c.sender_of(track) else { return }
@@ -716,6 +726,7 @@ fn Core.remove(mut c: Core, number: u64, now: Now) needs { blood_crypto.Native }
     if (try c.links.swap_remove(at)) is .Ok(link) {
         c.router.unregister(link.ufrag, number)
         if link.former is .Some(old) { c.router.forget(old) }
+        for old in link.retired { c.router.forget(old) }
         (move link).close(now.mono, mut c.out)
     }
     c.tokens.remove(m.token)
@@ -750,11 +761,15 @@ pub fn Core.packet(mut c: Core, from: std.sys.SocketAddr, bytes: [u8], now: Now)
     c.counts.bytes_in += bytes.len()
     let numbers = c.router.receivers(from, bytes)
     if numbers.is_empty() { c.counts.strangers += 1 }
+    let sort = artery.media.sort_of(bytes)
     for number in numbers {
         let .Some(at) = c.places.get_cloned(number) else { continue }
+        if !c.members[at].budget.takes(sort, bytes.len(), now.mono) { c.counts.excess += 1; continue }
         let heard: Vec<artery.media.Heard> = []
         let first = c.out.len()
         c.links[at].receive(from, bytes.to_vec(), now.mono, mut c.out, mut heard)
+        // A single report can ask for a thousand packets again.
+        if sort == .Report { c.members[at].budget.reports.owes((c.out.len() - first) * REPORT_NS, now.mono) }
         c.settle(at)
         // Where we send to is where we listen for them, so a stranger can't take an address over.
         for i in first..c.out.len() { let to = c.out[i].to; c.router.learn(to, number) }

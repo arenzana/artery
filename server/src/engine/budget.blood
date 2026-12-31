@@ -1,0 +1,40 @@
+/// What one member may have Artery do in a second. One thread carries every call, so without this a single browser could take
+/// it from all of them. Whatever is over a budget is thrown away before it's decrypted, which costs next to nothing.
+///
+/// Browsers were measured with a noisy camera and a noisy screen at once, with and without the limits of `artery.js`: at most
+/// 1540 datagrams of media and 1.8 MB in a second, 65 reports, and 10 checks. docs/SECURITY.md has more of that.
+namespace artery.engine
+
+/// What each datagram of media costs, so 2000 a second, and each byte of it from a budget of its own, so 2.5 MB a second. Three seconds' worth can come
+/// at once, for whole pictures and for browsers that try out how much a network bears.
+const MEDIA_NS: u64 = 500_000
+const MEDIA_BYTE_NS: u64 = 400
+const MEDIA_DEPTH_NS: u64 = 3_000_000_000
+/// The same for reports, which are also charged for each lost packet that they have sent again: 2000 a second, and 10,000 at
+/// once, as after a second without a network in a call full of cameras.
+const REPORT_NS: u64 = 500_000
+const REPORT_DEPTH_NS: u64 = 5_000_000_000
+/// Checks of the path, and what else isn't media: 100 a second, and 500 at once.
+const CHECK_NS: u64 = 10_000_000
+const CHECK_DEPTH_NS: u64 = 5_000_000_000
+/// Wishes for a whole picture: 50 a second, and 250 at once. Nobody can have more pictures than that.
+const WISH_NS: u64 = 20_000_000
+const WISH_DEPTH_NS: u64 = 5_000_000_000
+
+@derive(Copy)
+struct Budget {
+    media: artery.media.Purse = artery.media.Purse {}
+    bytes: artery.media.Purse = artery.media.Purse {}
+    reports: artery.media.Purse = artery.media.Purse {}
+    checks: artery.media.Purse = artery.media.Purse {}
+    wishes: artery.media.Purse = artery.media.Purse {}
+}
+
+/// Whether a member may have this datagram looked at.
+fn Budget.takes(mut b: Budget, sort: artery.media.Sort, bytes: u64, now: u64) -> bool {
+    match sort {
+        .Media => b.bytes.has(bytes * MEDIA_BYTE_NS, MEDIA_DEPTH_NS, now) && b.media.pays(MEDIA_NS, MEDIA_DEPTH_NS, now) && b.bytes.pays(bytes * MEDIA_BYTE_NS, MEDIA_DEPTH_NS, now)
+        .Report => b.reports.pays(REPORT_NS, REPORT_DEPTH_NS, now)
+        .Other => b.checks.pays(CHECK_NS, CHECK_DEPTH_NS, now)
+    }
+}
