@@ -28,9 +28,12 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: cd server && blood pkg fetch
       - run: cd test && npm ci --ignore-scripts --no-audit --no-fund && npx playwright-core install --with-deps --only-shell chromium
+      # Browsers' sound stands still on a machine that has nothing to play it on.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq pulseaudio >/dev/null && pulseaudio --start --exit-idle-time=-1 && pactl load-module module-null-sink
       - run: ./test.sh
       - run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact --no-banner --exit-code 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: built
           retention-days: 1
@@ -43,6 +46,7 @@ jobs:
   calls:
     name: ${{ matrix.suite }}
     needs: fast
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -57,6 +61,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: built }
       - run: cd test && npm ci --ignore-scripts --no-audit --no-fund && npx playwright-core install --with-deps chromium firefox webkit
+      # Browsers' sound stands still on a machine that has nothing to play it on.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq pulseaudio >/dev/null && pulseaudio --start --exit-idle-time=-1 && pactl load-module module-null-sink
       - run: |
           chmod +x server/build/artery
           export ARTERY="$PWD/server/build/artery" PAIR="${SUITE#* }"
@@ -73,4 +79,6 @@ jobs:
         with: { context: ., load: true, tags: artery-test, cache-from: type=gha, cache-to: "type=gha,mode=max" }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: 24 }
-      - run: cd test && npm ci --ignore-scripts --no-audit --no-fund && npx playwright-core install --with-deps --only-shell chromium && node --test --test-timeout=120000 --test-force-exit docker.test.mjs
+      # Browsers' sound stands still on a machine that has nothing to play it on.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq pulseaudio >/dev/null && pulseaudio --start --exit-idle-time=-1 && pactl load-module module-null-sink
+      - run: cd test && npm ci --ignore-scripts --no-audit --no-fund && npx playwright-core install --with-deps chromium webkit && node --test --test-timeout=120000 --test-force-exit docker.test.mjs
