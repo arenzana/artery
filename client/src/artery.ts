@@ -765,7 +765,6 @@ export class Call extends EventTarget {
       const sender = this.#senders.get(kind);
       if (sender) {
         if (sender.sender.track !== track) await sender.sender.replaceTrack(track);
-        sender.direction = "sendonly";
       } else {
         const sendEncodings = SIZES[kind];
         // A screen is mostly text, which has to be sharp more than smooth.
@@ -777,8 +776,9 @@ export class Call extends EventTarget {
     }
     for (const [kind, sender] of this.#senders) {
       if (outgoing.some((it) => it.kind === kind)) continue;
+      // The section stays as it is, with nothing in it. Were it to rest, Artery would forget its streams, which Chromium and
+      // Safari name only at their start, and a camera that was off couldn't come back.
       await sender.sender.replaceTrack(null);
-      sender.direction = "inactive";
     }
     // What we want. Your own sound from another of your devices would only be an echo.
     if (this.#can.includes("hear")) {
