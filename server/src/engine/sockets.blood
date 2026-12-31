@@ -18,8 +18,10 @@ const MAX_FROM_ONE: u64 = 100
 /// How often it's worked out how busy this thread is.
 const WINDOW_NS: u64 = 250_000_000
 const READ_BYTES: u64 = 65_536
-/// How many datagrams are read before WebSockets and timers have a turn, and how many packets of one TCP connection.
+/// How many datagrams are read before WebSockets and timers have a turn.
 const TURN: u64 = 256
+/// The same of one TCP connection. Few, since one person can have several, and tiny packets come faster than they're looked at.
+const TURN_OF_STREAM: u64 = 64
 /// How many new WebSockets are taken over before that. More of them can wait, but not without end.
 const ARRIVALS_A_TURN: u64 = 32
 pub const MAX_WAITING_TO_JOIN: u64 = 256
@@ -383,7 +385,7 @@ fn Engine.read_stream(mut e: Engine, number: u64, now: Now, mut poll: std.sys.Po
         let _ = std.os.into_raw(move f)
         is_open = match got { .Ok(n) => n > 0, .Err(why) => why.kind is .WouldBlock || why.is_interrupted() }
     }
-    let (packets, is_good, has_more) = next_packets(mut s.rx, TURN)
+    let (packets, is_good, has_more) = next_packets(mut s.rx, TURN_OF_STREAM)
     is_open = is_open && is_good
     if is_open && has_more && !e.behind.contains(number) { e.behind.push(number) }
     let newly = false
