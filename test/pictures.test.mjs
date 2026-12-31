@@ -112,6 +112,39 @@ for (const kind of ["chromium", "webkit", "firefox"]) {
   });
 }
 
+// Everything that comes later needs another offer, which a camera or a screen that has gone mustn't stand in the way of.
+for (const kind of ["chromium", "webkit", "firefox"]) for (const what of ["camera", "screen"]) for (const why of ["was off", "wasn't allowed"]) {
+  test(`somebody who joins ${kind} after its ${what} ${why} is heard and seen, and the ${what} can come back`, async () => {
+    const call = `later ${kind} ${what} ${why.length}`;
+    const may = async (can) => assert.equal((await artery.api("PATCH", `/calls/${encodeURIComponent(call)}/people/p0`, { body: { can } })).status, 200);
+    const people = await pair(call, [kind, "chromium"]);
+    const show = (colour) => (what === "camera" ? film(people[0], colour) : people[0].evaluate((c) => window.share(c), css(colour)));
+    await show(RED);
+    await sees(people[1], { p0: RED }, { kind: what });
+    if (why === "was off") await people[0].evaluate((it) => call[it].off(), what);
+    else await may(["hear", "voice"]);
+    await until("it ended", async () => (await look(people[1])).length === 0);
+
+    const late = await openPage(open.chromium, pages);
+    people.push(late);
+    await enter(late, call, "late", { frequency: 1500 });
+    await film(late, BLUE);
+    await hears(people[0], { p1: 1000, late: 1500 });
+    await sees(people[0], { late: BLUE });
+    await hears(late, { p0: 500, p1: 1000 });
+
+    if (why !== "was off") {
+      await may(["hear", "voice", "camera", "screen"]);
+      await until("the right is back", () => people[0].evaluate((it) => call.can.includes(it), what));
+    }
+    await show(GREEN);
+    await sees(people[1], { p0: GREEN, ...(what === "camera" && { late: BLUE }) }, { kind: what });
+    await sees(late, { p0: GREEN }, { kind: what });
+    assert.deepEqual(await events(people[0], "end"), []);
+    await leaveAll(people);
+  });
+}
+
 test("five people with cameras see each other", async () => {
   const colours = [RED, GREEN, BLUE, [200, 200, 0], [0, 180, 180]];
   const people = await pair("five", ["chromium", "webkit", "firefox", "webkit", "chromium"]);
