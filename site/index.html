@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Artery</title><meta name="description" content="Voice and video calls for any app, from one small server of your own.">
+<meta name="theme-color" content="#f6eee1"><link rel="icon" href="logo.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css"></head><body>
+<nav><a href="#top"><img src="logo.svg" alt="Artery" width="57" height="64"></a><a href="#add">Add calls</a><a href="#private">Encryption</a><a href="#plan">The plan</a></nav>
+<main id="top">
+<div class="pic"><img src="treehouses.webp" width="1600" height="900" alt="A great tree whose red sap reaches seven treehouses, with someone talking in each"></div>
+<section class="band"><div class="in open"><h1>Artery</h1><p>Voice and video calls for any app, from one small server of your own. Your app decides who may join, and Artery carries the call.</p></div></section>
+<section class="band red"><div class="in"><p class="note">Nothing here works yet. Artery is a design, and this page describes what it’s meant to do.</p></div></section>
+<section class="band" id="add"><div class="in two"><div><h2>Three steps to add calls</h2><ol class="steps"><li><h3>Run Artery</h3><p>One container and no database. Give it a key for your app.</p></li><li><h3>Sign a pass</h3><p>Your server signs an ordinary JWT that says who may join which call.</p></li><li><h3>Join in the browser</h3><p>One small script does the connecting.</p></li></ol></div>
+<pre><code>import { join } from
+  "https://calls.example.com/artery.js";
+
+const call = await join(pass);
+await call.voice.on();
+
+call.addEventListener("track",
+  ({ detail }) =&gt; {
+    tiles.append(detail.element);
+  });</code></pre></div></section>
+<section class="band night" id="private"><div class="in two"><h2>Not even Artery should hear you</h2><div><p>Calls are designed to be encrypted from end to end between the people in them, with post-quantum keys, so that a call recorded today couldn’t be opened by a quantum computer later.</p><p style="margin-top:16px">Nobody has reviewed that design yet. A cryptographer’s review is part of the plan.</p></div></div></section>
+<section class="band"><div class="in"><h2>Send once, reach everyone</h2><div class="grid"><div><h3>For small groups</h3><p>Up to about 25 people: a chat, a class, a support line, a watch party, voice in a game.</p></div><div><h3>The right size for each</h3><p>Cameras are sent in several sizes, and each viewer gets the one they need. Voice comes first when a connection struggles.</p></div><div><h3>Yours to dress</h3><p>There are no pages, accounts or calendar. The call looks like the rest of your app.</p></div></div></div></section>
+<section class="band red"><div class="in two"><div><h2>What it costs to run</h2><p>Mostly upload bandwidth. These are estimates for a call of five, from published figures for a similar service.</p></div><div><div class="bar">Voices only: about 1 Mbps<i style="width:3.1%"></i></div><div class="bar">Everyone’s camera in HD: about 32 Mbps<i style="width:100%"></i></div></div></div></section>
+<section class="band" id="plan"><div class="in two"><div><h2>The plan</h2><p>In this order, and each step is tested before the next begins.</p></div><ol class="state"><li>A trial: two browsers, voices only <b class="todo">Next</b></li><li>Calls with several people, and artery.js</li><li>End-to-end encryption</li><li>Cameras and shared screens</li><li>HTTP API, webhooks and metrics</li><li>Reviews, a container and an example app</li></ol></div></section>
+</main>
+<footer><div><p>Artery will be written in <a href="https://blood-lang.org">Blood</a>. Its first user will be Blood Diamond, a team chat.</p></div></footer>
+</body></html>
