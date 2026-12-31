@@ -57,7 +57,8 @@ There's one `RTCPeerConnection`. The browser always offers, and Artery only answ
 - **`sends`** names the section of each thing you send: `voice`, `camera`, `screen` or `screen-sound`, one of each.
 - **`wants`** names the section for each track you receive. An empty `track` is a section with nothing in it. When a track
   ends, use its section for the next one. `size` is `large` unless you say `small` or `none`.
-- **Sections stay** in every later offer, in the same order, as RFC 8829 has it.
+- **Sections stay** in every later offer, in the same order, as RFC 8829 has it. One that a camera was sent in stays
+  `sendonly` while it's off, or Artery forgets its streams, which browsers name only when they start.
 - **`id`** is any number of yours. The answer has the same one. Wait for it before you offer again.
 
 ```json

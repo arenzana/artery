@@ -97,6 +97,21 @@ test("a screen and a camera at once, and one who comes late sees both within sec
   await leaveAll([...people, late]);
 });
 
+for (const kind of ["chromium", "webkit", "firefox"]) {
+  test(`a camera and a screen in ${kind} that were off come back`, async () => {
+    const people = await pair(`back ${kind}`, [kind, "chromium"]);
+    for (const [first, second] of [[RED, GREEN], [BLUE, RED]]) {
+      await film(people[0], first);
+      await people[0].evaluate((c) => window.share(c), css(second));
+      await sees(people[1], { p0: first });
+      await sees(people[1], { p0: second }, { kind: "screen" });
+      await people[0].evaluate(() => Promise.all([call.camera.off(), call.screen.off()]));
+      await until("both ended", async () => (await look(people[1])).length === 0);
+    }
+    await leaveAll(people);
+  });
+}
+
 test("five people with cameras see each other", async () => {
   const colours = [RED, GREEN, BLUE, [200, 200, 0], [0, 180, 180]];
   const people = await pair("five", ["chromium", "webkit", "firefox", "webkit", "chromium"]);
