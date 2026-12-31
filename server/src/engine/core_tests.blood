@@ -794,6 +794,25 @@ test "any messages, in any order, leave everyone else's call alone" {
     }
 }
 
+test "somebody whose address changed is told to search again, though others talk all the while" {
+    provide { blood_crypto.Native, std.sys.Host } {
+        let w = two_talking()?
+        // His checks come from elsewhere now, and nothing that's sent to the old address arrives.
+        w.browsers[1].address = std.sys.SocketAddr.parse("10.0.9.9:6000") ?? server_address()
+        for n in 0..600 {
+            w.at += SECOND / 50
+            let now = w.now()
+            if (w.browsers[1].agent.next_deadline() ?? std.u64.MAX) <= now.mono { w.browsers[1].agent.apply(.Timer, now.mono) ?? () }
+            // Her packet is there first at each moment, as when the calls are busy.
+            w.speak(0, (n + 100).to_u16(), b"talking")
+            if w.core.due() <= w.at { w.core.tick(now) }
+            w.settle()
+        }
+        assert w.told(1, "restart").len() >= 1
+        (move w).end()
+    }
+}
+
 test "a handshake that's damaged on the way hurts nobody else" {
     provide { blood_crypto.Native, std.sys.Host } {
         let w = two_talking()?
