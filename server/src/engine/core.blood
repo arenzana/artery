@@ -150,6 +150,9 @@ struct Socket { member: Option<u64>, opened: u64, owes: u64 }
 @derive(Copy)
 struct Ruling { until: i64, removed_at: Option<i64>, can: Option<artery.passes.Rights>, can_at: i64 }
 
+/// What a member's link had to say while something else was done with it, which has its turn after that.
+struct Unheard { number: u64, heard: Vec<artery.media.Heard> }
+
 /// Counts since the start, for `/metrics`.
 @derive(Copy, Eq, Show)
 pub struct Counts {
@@ -178,6 +181,9 @@ pub linear struct Core {
     priv router: ice.Router
     priv last: u64
     priv swept: u64
+    priv unheard: Vec<Unheard>
+    /// When the newest call began, in milliseconds, so that no two are said to have begun at the same time.
+    priv last_began: i64
     pub todo: Vec<Do>
     pub out: Vec<artery.media.Sent>
     pub happened: Vec<Happened>
@@ -195,7 +201,7 @@ pub fn Core.new(setup: Setup) -> Core needs { std.sys.Random } fails { std.sys.I
     let certificate = artery.media.Certificate { certificate: setup.certificate.certificate.clone(), key: std.Redacted.new(setup.certificate.key.expose().to_owned()) }
     Core {
         setup: Setup { apps: setup.apps.clone(), addresses: setup.addresses.clone(), tcp: setup.tcp.clone(), certificate }, calls, members: [], links: Vec.new_linear(), places: Map.new(), tokens, sockets: Map.new(), rulings, router: ice.Router.new()
-        last: 0, swept: 0, todo: [], out: [], happened: [], gone: [], counts: Counts {}, busy: 0
+        last: 0, swept: 0, unheard: [], last_began: 0, todo: [], out: [], happened: [], gone: [], counts: Counts {}, busy: 0
     }
 }
 
@@ -454,6 +460,15 @@ fn Core.obey(mut c: Core, number: u64, move heard: Vec<artery.media.Heard>, now:
     }
 }
 
+/// Keeps what a link said while a packet was passed on to it. It says so only once, and dropped, the browser would never hear
+/// that it has to search for a way again.
+fn Core.keep(mut c: Core, number: u64, move heard: Vec<artery.media.Heard>) { if !heard.is_empty() { c.unheard.push(Unheard { number, heard: move heard }) } }
+
+/// Passes that on. Doing so can bring more of it, which waits for the next time.
+fn Core.obey_unheard(mut c: Core, now: Now) needs { blood_crypto.Native } {
+    for u in move std.mem.take(mut c.unheard) { let Unheard { number, heard } = move u; c.obey(number, move heard, now) }
+}
+
 /// Gives a packet of somebody's track to everyone who receives it.
 fn Core.forward(mut c: Core, number: u64, transceiver: u64, layer: u64, move packet: rtp.Packet, now: Now) needs { blood_crypto.Native } {
     let .Some(at) = c.places.get_cloned(number) else { return }
@@ -488,6 +503,7 @@ fn Core.forward(mut c: Core, number: u64, transceiver: u64, layer: u64, move pac
         if !is_sound { c.members[to].seats[target.seat].pictures.number(source, mut copy.payload) }
         let heard: Vec<artery.media.Heard> = []
         c.links[to].send(target.member, move copy, now.mono, mut c.out, mut heard)
+        c.keep(target.member, move heard)
     }
 }
 
@@ -498,6 +514,7 @@ fn Core.ask_picture(mut c: Core, at: u64, t: u64, layer: u64, now: Now) needs { 
     c.members[at].tracks[t].layers[layer].asked = .Some(now.mono)
     let heard: Vec<artery.media.Heard> = []
     c.links[at].want_picture(c.members[at].tracks[t].transceiver, layer, now.mono, mut c.out, mut heard)
+    c.keep(c.members[at].number, move heard)
 }
 
 /// Asks for a whole picture wherever somebody waits for one to begin with or to change size at.
@@ -733,6 +750,7 @@ pub fn Core.packet(mut c: Core, from: std.sys.SocketAddr, bytes: [u8], now: Now)
         for i in first..c.out.len() { let to = c.out[i].to; c.router.learn(to, number) }
         c.obey(number, move heard, now)
     }
+    c.obey_unheard(now)
     if numbers.is_empty() { .None } else { .Some(numbers[0]) }
 }
 
@@ -756,6 +774,7 @@ pub fn Core.tick(mut c: Core, now: Now) needs { blood_crypto.Native } {
         c.obey(number, move heard, now)
     }
     if now.mono >= c.swept + SWEEP_NS { c.swept = now.mono; c.sweep(now) }
+    c.obey_unheard(now)
 }
 
 /// Looks for whoever didn't come back, whose time is over, and who never showed a pass.
