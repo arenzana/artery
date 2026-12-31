@@ -1,8 +1,8 @@
 # Artery on one machine. Put your address in MEDIA_ADDRESSES and your apps in apps.json, then `docker compose up -d`.
 services:
   artery:
-    build: .
-    image: artery
+    # To update, change the number and run `docker compose up -d`.
+    image: ghcr.io/arenzana/artery:0.1.0
     restart: unless-stopped
     ports:
       # For your HTTPS proxy, which has to be on this machine.
