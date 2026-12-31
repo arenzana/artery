@@ -9,3 +9,4 @@ client/dist
 apps.json
 server/build
 test/load/load
+test/compare/compare
