@@ -326,3 +326,61 @@ test("a right that's taken while the browser asks keeps the microphone off", asy
   assert.deepEqual(await page.evaluate(() => window.live()), []);
   await leaveAll([page]);
 });
+
+test("joining that fails halfway leaves nothing behind", async () => {
+  for (const kind of ["chromium", "webkit", "firefox"]) {
+    const page = await openPage(open[kind], pages, { prepare: (it) => it.addInitScript(() => {
+      RTCPeerConnection.prototype.setLocalDescription = async () => { throw new Error("no luck"); };
+      const Work = window.Worker;
+      window.workers = [];
+      window.Worker = class extends Work { constructor(...given) { super(...given); window.workers.push(this); } terminate() { this.isEnded = true; super.terminate(); } };
+    }) });
+    const name = `halfway ${kind}`;
+    const failure = await page.evaluate((pass) => window.enter(pass).then(() => "joined", (error) => error.message), pass(name, "maya"));
+    assert.equal(failure, "no luck");
+    await until("nobody is there", async () => (await artery.api("GET", `/calls/${encodeURIComponent(name)}`)).status === 404, 2000);
+    assert.deepEqual(await page.evaluate(() => [window.peers.map((peer) => peer.connectionState), window.workers.map((it) => it.isEnded)]), [["closed"], [true]]);
+    await page.context().close();
+  }
+});
+
+test("a microphone that can't be sent is let go of", async () => {
+  const page = await openPage(open.chromium, pages, { prepare: devices });
+  await enter(page, "unsendable", "maya");
+  const told = await page.evaluate(async () => {
+    const real = RTCPeerConnection.prototype.setLocalDescription;
+    RTCPeerConnection.prototype.setLocalDescription = async () => { throw new Error("no luck"); };
+    const on = call.voice.on();
+    window.asked.pop()();
+    const failure = await on.catch((error) => error.message);
+    RTCPeerConnection.prototype.setLocalDescription = real;
+    return [failure, await window.live(), call.voice.track ?? null, call.state];
+  });
+  assert.deepEqual(told, ["no luck", [], null, "connected"]);
+  await leaveAll([page]);
+});
+
+test("a new pass that comes after leaving brings nobody back", async () => {
+  // An Artery that has forgotten everyone, and takes no old pass.
+  let connections = 0;
+  const page = await openPage(open.chromium, pages, { prepare: (it) => it.routeWebSocket(/\/v1\//, (near) => {
+    const which = ++connections;
+    near.onMessage((data) => {
+      const { type } = JSON.parse(data);
+      if (type === "join" && which !== 2 && which !== 3) near.send(JSON.stringify({ type: "joined", device: `d${which}`, resume: "r", can: [], people: [] }));
+      else if (type === "resume") near.send('{"type":"error","code":"gone","error":""}');
+      else if (type === "join") near.send('{"type":"error","code":"pass-expired","error":""}');
+      if (which === 1 && type === "join") setTimeout(() => near.close({ code: 3001 }), 300);
+    });
+  }) });
+  await page.evaluate((pass) => {
+    window.renewed = new Promise((done) => { window.renew = () => new Promise((give) => { done(); window.give = () => give(pass); }); });
+    return window.enter(pass, { encryption: "transport", renews: true });
+  }, pass("after leaving", "maya"));
+  await page.evaluate(() => window.renewed);
+  assert.equal(connections, 3);
+  await page.evaluate(() => { call.leave(); window.give(); });
+  await sleep(1000);
+  assert.deepEqual([connections, await state(page)], [3, "ended"]);
+  await leaveAll([page]);
+});

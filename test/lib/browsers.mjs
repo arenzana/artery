@@ -197,7 +197,8 @@ export const describe = async (page) =>
       if (peer.connectionState !== "closed") (await peer.getStats()).forEach((r) => { if (["candidate-pair", "local-candidate", "remote-candidate", "inbound-rtp", "transport"].includes(r.type)) pairs.push(`${r.type} ${r.state ?? r.dtlsState ?? r.address ?? r.packetsReceived} ${r.candidateType ?? ""} ${r.requestsSent ?? ""}/${r.responsesReceived ?? ""}`); });
       peers.push({ connection: peer.connectionState, ice: peer.iceConnectionState, gathering: peer.iceGatheringState, signaling: peer.signalingState, pairs, ice_lines: peer.remoteDescription?.sdp.split("\r\n").filter((l) => /^(m=|a=(ice|setup|candidate|send|recv|inactive))/.test(l)) });
     }
-    return JSON.stringify({ state: window.call?.state, contexts: window.audioState?.(), hidden: document.visibilityState, peers, log: window.log.slice(-12) }, null, 1);
+    const counts = await Promise.resolve(window.call?._counts()).catch(String);
+    return JSON.stringify({ state: window.call?.state, counts, contexts: window.audioState?.(), hidden: document.visibilityState, peers, log: window.log.slice(-12) }, null, 1);
   })} ${page.errors}`;
 
 export const look = (page) => page.evaluate(() => window.look());

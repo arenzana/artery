@@ -2,21 +2,22 @@
 import { type Bytes, Refused } from "./frames.ts";
 import { type Kind, Keyring, type Place } from "./keys.ts";
 
-/** What the page asks for. Each has an answer with the same number. */
+/** What the page asks for. Each has an answer with the same number, and `broken` comes by itself. */
 export type Ask =
   | { do: "make"; place: Place; vouchers?: JsonWebKey[] }
   | { do: "announce"; voucher?: string }
   | { do: "meet"; device: string; person: string; keys: string | undefined }
   | { do: "forget"; device: string }
+  | { do: "keep"; devices: string[] }
   | { do: "turn" }
   | { do: "use"; number: number; within: number }
   | { do: "receive"; device: string; number: number; box: string }
   | { do: "code" }
   | { do: "counts" };
-/** What a transform is told: what it sends, or the number of the seat that it receives. */
-export type Way = { way: "out"; kind: Kind } | { way: "in"; seat: number };
-/** Who's in a seat. It has no answer, since it only has to come before the frames do. */
-export interface Seated { seat: number; from: { device: string; kind: Kind } | undefined }
+/** What a transform is told: what it sends, or the number of the seat that it receives, and over which connection. */
+export type Way = { peer: number } & ({ way: "out"; kind: Kind } | { way: "in"; seat: number });
+/** Who's in a seat, or that it's gone for good. It has no answer, since it only has to come before the frames do. */
+export interface Seated { seat: number; from: { device: string; kind: Kind } | undefined; isGone?: boolean }
 
 interface Transformer { options: Way; readable: ReadableStream<Frame>; writable: WritableStream<Frame>; sendKeyFrameRequest?: () => Promise<unknown> }
 interface Frame { data: ArrayBuffer }
@@ -53,6 +54,11 @@ async function answer(ask: Ask): Promise<unknown> {
       return made().meet(ask.device, ask.person, ask.keys);
     case "forget":
       return made().forget(ask.device);
+    case "keep": {
+      const here = new Set(ask.devices);
+      for (const device of made().devices) if (!here.has(device)) made().forget(device);
+      return;
+    }
     case "turn":
       return made().turn();
     // Timed here, since a page that's hidden has its timers slowed. Whichever time comes first counts, and an older key never
@@ -70,7 +76,7 @@ async function answer(ask: Ask): Promise<unknown> {
     case "code":
       return made().safetyCode();
     case "counts":
-      return { ...counts };
+      return { ...counts, seats: seats.size, pictures: pictures.size };
   }
 }
 
@@ -78,7 +84,13 @@ async function answer(ask: Ask): Promise<unknown> {
 let last: Promise<unknown> = Promise.resolve();
 scope.onmessage = ({ data }) => {
   if (typeof data !== "object") return;
-  if ("seat" in data) return void seats.set(data.seat, data.from);
+  if ("seat" in data) {
+    isWaiting.delete(data.seat);
+    if (data.from) seats.set(data.seat, data.from);
+    else seats.delete(data.seat);
+    if (data.isGone) pictures.delete(data.seat);
+    return;
+  }
   const { id, ask } = data;
   last = last.then(() => answer(ask)).then(
     (result) => scope.postMessage({ id, result }),
@@ -112,7 +124,10 @@ async function pass(way: Way, frame: Frame, on: TransformStreamDefaultController
 scope.onrtctransform = ({ transformer }) => {
   const { options, readable, writable } = transformer;
   if (options.way === "in") pictures.set(options.seat, transformer);
-  void readable.pipeThrough(new TransformStream<Frame, Frame>({ transform: (frame, on) => pass(options, frame, on) })).pipeTo(writable).catch(() => undefined);
+  void readable.pipeThrough(new TransformStream<Frame, Frame>({ transform: (frame, on) => pass(options, frame, on) })).pipeTo(writable).catch((error: unknown) => {
+    // The page knows whether the connection was closed, which ends this as well, or whether nothing gets through any more.
+    scope.postMessage({ broken: options.peer, message: String(error) });
+  });
 };
 
 setInterval(() => ring?.tidy(), 5000);
