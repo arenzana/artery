@@ -158,10 +158,10 @@ test("rights that are taken during a call stop a voice, and come back when they'
   await hears(people[1], others(2, 1));
   assert.equal((await artery.api("PATCH", "/calls/rights/people/p0", { body: { can: ["hear"] } })).status, 200);
   await until("untrack", async () => (await events(people[1], "untrack")).length === 1);
-  await until("told", async () => (await events(people[0], "can")).length === 1);
+  await until("told", async () => (await events(people[0], "can")).at(-1)?.can.join() === "hear");
   await hears(people[0], { p1: tone(1) });
   assert.equal((await artery.api("PATCH", "/calls/rights/people/p0", { body: { can: ["hear", "voice"] } })).status, 200);
-  await until("told again", async () => (await events(people[0], "can")).length === 2);
+  await until("told again", async () => (await events(people[0], "can")).at(-1)?.can.join() === "hear,voice");
   await people[0].evaluate((f) => window.speak(f), 2700);
   await hears(people[1], { p0: 2700 });
   await leaveAll(people);
@@ -180,3 +180,33 @@ test("somebody put out is told why, and their old pass is no use", async () => {
   await until("the end for all", async () => (await events(people[1], "end"))[0]?.code === "ended");
   await leaveAll(people);
 });
+
+for (const kind of ["chromium", "webkit", "firefox"]) {
+  test(`a page in ${kind} that listens once it has joined is told of everything, however fast Artery answered`, async () => {
+    const [maya] = await gather(`early ${kind}`, ["chromium"]);
+    const late = await openPage(open[kind], pages);
+    const told = await late.evaluate(async (given) => {
+      const { join } = await import(`${given.url}/artery.js`);
+      // Whatever `Call` gives out before anyone can listen is noted here, so this doesn't hang on how fast the machine is.
+      const early = [];
+      const dispatch = EventTarget.prototype.dispatchEvent;
+      let hasJoined = false;
+      EventTarget.prototype.dispatchEvent = function (event) { if (!hasJoined && this.constructor.name.endsWith("Call")) early.push(event.type); return dispatch.call(this, event); };
+      // Joining is over only well after the sound has been arranged and the connection made.
+      const answered = RTCPeerConnection.prototype.setRemoteDescription;
+      RTCPeerConnection.prototype.setRemoteDescription = async function (...it) { await answered.apply(this, it); await new Promise((done) => setTimeout(done, 300)); };
+      const wrapped = async () => join(given.pass, { encryption: "transport" });
+      const call = await wrapped();
+      hasJoined = true;
+      const heard = [];
+      for (const type of ["track", "state"]) call.addEventListener(type, ({ detail }) => heard.push(type === "track" ? `track of ${detail.person.id}` : type));
+      await new Promise((done) => setTimeout(done, 300));
+      await call.leave();
+      return { early, heard };
+    }, { url: artery.url, pass: pass(`early ${kind}`, "late") });
+    assert.deepEqual(told.early, []);
+    assert.deepEqual(told.heard.filter((it) => it.startsWith("track")), ["track of p0"]);
+    assert.ok(told.heard.includes("state"), told.heard.join());
+    await leaveAll([maya, late]);
+  });
+}

@@ -75,7 +75,8 @@ The options of `join`:
 | `server` | where Artery is, such as `"https://calls.example.com"`. Needed when `artery.js` comes from somewhere else |
 | `vouchedBy` | not built: your server's public key, if it [vouches for people's](encryption.md#knowing-its-really-them) |
 
-The call tells you of these events, with what's in brackets in `detail`:
+The call tells you of these events, with what's in brackets in `detail`. They wait until you have the call, so **add your
+listeners right after `join`, before anything else you wait for**:
 
 | | |
 |---|---|

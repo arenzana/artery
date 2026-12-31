@@ -26,8 +26,8 @@ Adding calls to an app takes three steps:
 import { join } from "https://calls.example.com/artery.js";
 
 const call = await join(pass, { encryption: "transport" });
-await call.voice.on();
 call.addEventListener("track", ({ detail }) => tiles.append(detail.element));
+await call.voice.on();
 ```
 
 The [documentation](docs/README.md) has the rest, from [getting started](docs/getting-started.md) to
