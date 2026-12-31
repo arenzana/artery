@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { FrameKey, MAX_COUNTER, Opener, Seen, Sealer, clearBytes, decodeHeader, deriveKey, encodeHeader } from "../client/src/frames.ts";
 import { KINDS, Keyring } from "../client/src/keys.ts";
 import { XWing } from "../client/src/xwing.ts";
+import { WRONG, announced } from "./lib/keys.mjs";
 
 const fromClient = createRequire(new URL("../client/package.json", import.meta.url));
 const { CipherSuite, HkdfSha256 } = await import(pathToFileURL(fromClient.resolve("@hpke/core")).href);
@@ -310,6 +311,28 @@ test("keys that don't belong together, or to this person and call, are refused",
   await assert.rejects(fresh().then((ring) => ring.meet("maya", "leo", maya.keys)), refused("unproven"));
   await assert.rejects(fresh().then((ring) => ring.meet("maya", "maya", undefined)), refused("malformed"));
   for (const place of [{ app: "other", call: "kitchen" }, { app: "demo", call: "garden" }]) await assert.rejects(Keyring.make({ ...place, person: "ada" }).then((ring) => ring.meet("maya", "maya", maya.keys)), refused("unproven"));
+});
+
+test("somebody whose key nothing can be locked for is refused as they're met, and the others go on", async () => {
+  const { maya, leo, turn } = await people(["maya", "leo"]);
+  // Made in the same way, a good one is taken.
+  await maya.ring.meet("ada", "ada", await announced({ ...PLACE, person: "ada" }));
+  maya.ring.forget("ada");
+  for (const wrong of WRONG) await assert.rejects(maya.ring.meet("eve", "eve", await announced({ ...PLACE, person: "eve" }, { wrong })), refused("malformed"), wrong);
+  assert.deepEqual(maya.ring.devices, ["leo"]);
+  await turn("maya");
+  assert.deepEqual(await leo.ring.open("maya", "voice", await maya.ring.lock("voice", text("still here"))), text("still here"));
+});
+
+test("keys that wait at the same time are used in their order, and never an older one after a newer", async () => {
+  const { maya, turn } = await people(["maya", "leo"]);
+  const turnOf = async () => Number(decodeHeader(await maya.ring.lock("voice", text("x"))).key >> 2n);
+  const [one, two, three] = [await turn("maya", false), await turn("maya", false), await turn("maya", false)];
+  maya.ring.use(one.number);
+  assert.equal(await turnOf(), one.number);
+  maya.ring.use(three.number);
+  maya.ring.use(two.number);
+  assert.equal(await turnOf(), three.number);
 });
 
 /** An Artery that puts itself between two people, with keys of its own for each. */
