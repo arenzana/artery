@@ -9,13 +9,14 @@ services:
       - "127.0.0.1:7880:7880"
       # Sound and pictures, straight from browsers.
       - "7882:7882/udp"
-      # The same, from networks that block UDP.
-      - "7882:7882/tcp"
+      # The same, from networks that block UDP. docs/hosting.md says how to have it on port 443.
+      - "${MEDIA_TCP_ON:+$MEDIA_TCP_ON:}${MEDIA_TCP_PORT:-7882}:${MEDIA_TCP_PORT:-7882}/tcp"
       # The counts, for this machine only.
       - "127.0.0.1:7881:7881"
     environment:
       APPS_FILE: /etc/artery/apps.json
       MEDIA_ADDRESSES: ${MEDIA_ADDRESSES:?the address where browsers can reach port 7882}
+      MEDIA_TCP_PORT: ${MEDIA_TCP_PORT:-7882}
     volumes:
       - ./apps.json:/etc/artery/apps.json:ro
     read_only: true
