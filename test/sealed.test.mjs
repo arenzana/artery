@@ -59,10 +59,12 @@ const headers = (frames) => frames.filter(({ size }) => size > 0).map(({ isPictu
   return { turn: Number(key >> 2n), kind: Number(key & 3n), counter: Number(counter) };
 });
 
+/** Played as sound, what's encrypted is noise, whose peak is now and then a clear one. All that were seen lay below 700 Hz. */
+const TONE = 2600;
 for (const kind of KINDS) {
   test(`what Artery passes on gives neither the tone nor the picture, played in ${kind}`, async () => {
     const maya = await openPage(open[kind], pages);
-    await enter(maya, `tap ${kind}`, "maya", { frequency: 700 });
+    await enter(maya, `tap ${kind}`, "maya", { frequency: TONE });
     await maya.evaluate(() => window.film("rgb(200 0 0)"));
     const friend = await openPage(open.chromium, pages);
     await enter(friend, `tap ${kind}`, "friend");
@@ -70,10 +72,10 @@ for (const kind of KINDS) {
     await enter(spy, `tap ${kind}`, "spy");
     await spy.evaluate(() => window.hang(320));
     await friend.evaluate(() => window.hang(320));
-    await Promise.all([hears(friend, { maya: 700 }), sees(friend, { maya: RED })]);
+    await Promise.all([hears(friend, { maya: TONE }), sees(friend, { maya: RED })]);
     await until("the spy has both", async () => { const all = await taken(spy); return all.filter((f) => f.isPicture).length > 20 && all.filter((f) => !f.isPicture).length > 50; }, 30_000);
     for (let i = 0; i < 6; i++) {
-      for (const heard of await listen(spy)) assert.ok(!isTone(heard, 700), `heard ${JSON.stringify(heard)}`);
+      for (const heard of await listen(spy)) assert.ok(!isTone(heard, TONE), `heard ${JSON.stringify(heard)}`);
       for (const seen of await look(spy)) assert.ok(!isRed(seen), `saw ${JSON.stringify(seen)}`);
     }
     const all = headers(await taken(spy));
@@ -85,7 +87,7 @@ for (const kind of KINDS) {
   test(`the same spy in ${kind} does hear and see a call without the encryption, so it would have noticed`, async () => {
     const options = { encryption: "transport" };
     const maya = await openPage(open[kind], pages);
-    await enter(maya, `plain ${kind}`, "maya", { frequency: 700, options });
+    await enter(maya, `plain ${kind}`, "maya", { frequency: TONE, options });
     await maya.evaluate(() => window.film("rgb(200 0 0)"));
     const spy = await openPage(open[kind], pages, { prepare: tapped });
     await spy.evaluate(() => { window.isPlain = true; });
@@ -93,7 +95,7 @@ for (const kind of KINDS) {
     assert.equal(await code(spy), undefined);
     await until("both tracks", () => spy.evaluate(() => window.call.people[0]?.tracks.length === 2));
     await spy.evaluate(() => window.hang(320));
-    await Promise.all([hears(spy, { maya: 700 }), sees(spy, { maya: RED })]);
+    await Promise.all([hears(spy, { maya: TONE }), sees(spy, { maya: RED })]);
     await until("the tap has both", async () => { const all = await taken(spy); return all.some((f) => f.isPicture) && all.some((f) => !f.isPicture); });
     await leaveAll([maya, spy]);
   });
