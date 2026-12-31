@@ -1,0 +1,8 @@
+# gitleaks' own rules, but for keys that tests make up. Anything outside a test is a finding.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Keys that tests make up"
+targetRules = ["generic-api-key", "jwt"]
+paths = ['''_tests\.blood$''', '''^test/.*\.mjs$''']
