@@ -3,8 +3,8 @@
 A call service that any app can use. Each person in a call sends their voice, camera and screen here once, and it
 passes them on to the others.
 
-Calls, the HTTP API, webhooks and pictures in two sizes are built. End-to-end encryption isn't. Read `docs/api.md` above
-all, `docs/PROTOCOL.md` for what goes over the WebSocket, and `docs/SECURITY.md` for what it stands on.
+Calls, the HTTP API, webhooks, pictures in two sizes and end-to-end encryption are built. No cryptographer has reviewed the last, and
+whatever says that it's there says that too. Read `docs/api.md` above all, `docs/PROTOCOL.md` for what goes over the WebSocket, and `docs/SECURITY.md` for what it stands on.
 
 ## Where things are
 
@@ -15,7 +15,9 @@ all, `docs/PROTOCOL.md` for what goes over the WebSocket, and `docs/SECURITY.md`
 | `server/src/media/` | One browser's connection. The only place that touches the WebRTC library, but for `engine/` rewriting packets |
 | `server/src/engine/` | The calls. `core.blood` has the rules and no sockets, so its tests run whole calls in memory. One thread owns it |
 | `server/src/web/`, `post/` | The HTTP API, and webhooks |
-| `client/` | `artery.js`, in TypeScript |
+| `client/src/artery.ts` | `artery.js`, in TypeScript. `node build.mjs` makes one file of it, with the worker inside |
+| `client/src/frames.ts`, `keys.ts`, `xwing.ts` | The encryption, with nothing of a browser's page in it, so Node tests it. `worker.ts` runs it, `sealing.ts` asks it |
+| `test/vectors/` | Published examples, with where each is from |
 | `test/` | Tests with real browsers, bad networks, hostile input and load |
 
 ## Decisions already made
@@ -23,7 +25,8 @@ all, `docs/PROTOCOL.md` for what goes over the WebSocket, and `docs/SECURITY.md`
 Don't undo these without asking the owner.
 
 - **It's in Blood**, 0.0.28, not Go or Rust. The browser's client is TypeScript that apps add
-  with one import. The only code of others that may ever be in it is reviewed post-quantum cryptography. Now there's none.
+  with one import. The only code of others in it is cryptography, listed in `docs/SECURITY.md`. We never
+  write our own.
 - **It belongs to no app.** Blood Diamond is its first user, and nothing here may know about it: no names, ideas or
   shortcuts of its own. What it needs, any app has to be able to use.
 - **Easy to add to an app.** A signed pass and one import are enough for a call. Whatever makes that harder needs a very
@@ -31,8 +34,7 @@ Don't undo these without asking the owner.
 - **Your app decides, Artery connects.** No accounts, no pages, no invitations.
 - **Calls are encrypted end to end, with post-quantum keys**, unless the app turns it off in the browser. Nothing may
   need Artery to read media: no server-side speaking detection, no captions, no recording. It never falls back
-  quietly. The protocol follows published standards, and isn't ours to improvise. Until it's built, `join` refuses unless
-  the app says `encryption: "transport"`.
+  quietly. The protocol follows published standards, and isn't ours to improvise.
 - **It only forwards.** No mixing, no re-encoding, no recording.
 - **It keeps nothing on disk**, and its logs don't say who was in a call.
 - **It stays small:** one process, one container, no database.

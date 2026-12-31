@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { pass, sleep, startArtery, until } from "./lib/artery.mjs";
-import { enter, events, hears, hearsNothingOf, isTone, launchers, listen, openPage, startPages, state } from "./lib/browsers.mjs";
+import { enter, events, hears, hearsNothingOf, isTone, startBrowsers, listen, openPage, startPages, state } from "./lib/browsers.mjs";
 
 const tone = (i) => 400 + i * 230;
 const open = {};
@@ -11,7 +11,7 @@ let pages;
 before(async () => {
   artery = await startArtery();
   pages = await startPages(artery);
-  await Promise.all(Object.keys(launchers).map(async (kind) => { open[kind] = await launchers[kind](); }));
+  Object.assign(open, await startBrowsers());
 });
 after(async () => {
   await Promise.all(Object.values(open).map((browser) => browser.close()));
@@ -195,18 +195,18 @@ for (const kind of ["chromium", "webkit", "firefox"]) {
       // Joining is over only well after the sound has been arranged and the connection made.
       const answered = RTCPeerConnection.prototype.setRemoteDescription;
       RTCPeerConnection.prototype.setRemoteDescription = async function (...it) { await answered.apply(this, it); await new Promise((done) => setTimeout(done, 300)); };
-      const wrapped = async () => join(given.pass, { encryption: "transport" });
+      const wrapped = async () => join(given.pass);
       const call = await wrapped();
       hasJoined = true;
       const heard = [];
-      for (const type of ["track", "state"]) call.addEventListener(type, ({ detail }) => heard.push(type === "track" ? `track of ${detail.person.id}` : type));
+      for (const type of ["track", "state", "safety-code"]) call.addEventListener(type, ({ detail }) => heard.push(type === "track" ? `track of ${detail.person.id}` : type));
       await new Promise((done) => setTimeout(done, 300));
       await call.leave();
-      return { early, heard };
+      return { early, heard, order: heard.indexOf("safety-code") < heard.indexOf("track of p0") };
     }, { url: artery.url, pass: pass(`early ${kind}`, "late") });
     assert.deepEqual(told.early, []);
     assert.deepEqual(told.heard.filter((it) => it.startsWith("track")), ["track of p0"]);
-    assert.ok(told.heard.includes("state"), told.heard.join());
+    assert.ok(told.heard.includes("state") && told.order, told.heard.join());
     await leaveAll([maya, late]);
   });
 }

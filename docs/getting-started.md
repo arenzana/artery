@@ -1,7 +1,7 @@
 # Getting started
 
-> There's no image to pull yet, so the first step builds one from this repository. Calls aren't
-> [encrypted end to end](encryption.md) yet either: Artery can hear them.
+> There's no image to pull yet, so the first step builds one from this repository. Calls are
+> [encrypted end to end](encryption.md), which no cryptographer has reviewed.
 
 By the end you'll have a page where two people can talk. You need Docker, and Node for the example's server.
 
@@ -69,7 +69,7 @@ Save this as `index.html`:
 
   document.querySelector("button").onclick = async () => {
     const pass = await (await fetch("/pass")).text();
-    const call = await join(pass, { encryption: "transport" });
+    const call = await join(pass);
     call.addEventListener("track", ({ detail }) => document.body.append(detail.element));
     const list = () => {
       document.querySelector("ul").replaceChildren(

@@ -4,7 +4,9 @@ namespace artery.protocol
 fn why(text: str) -> str { match try read(text) { .Ok(_) => "good", .Err(bad) => bad.why } }
 
 test "reads each message" {
-    assert read("{\"type\":\"join\",\"pass\":\"a.b.c\"}")? == .Join { pass: "a.b.c" }
+    assert read("{\"type\":\"join\",\"pass\":\"a.b.c\"}")? == .Join { pass: "a.b.c", keys: .None }
+    assert read("{\"type\":\"join\",\"pass\":\"a.b.c\",\"keys\":\"1~aZ-_09.x\"}")? == .Join { pass: "a.b.c", keys: .Some("1~aZ-_09.x") }
+    assert read("{\"type\":\"keys\",\"number\":3,\"boxes\":[{\"to\":\"d\",\"box\":\"A~B\"}]}")? == .Keys { number: 3, boxes: [Box { to: "d", box: "A~B" }] }
     assert read("{\"type\":\"resume\",\"token\":\"t\"}")? == .Resume { token: "t" }
     assert read("{\"type\":\"mute\",\"track\":\"x\",\"muted\":true}")? == .Mute { track: "x", muted: true }
     assert read("{\"type\":\"quality\",\"track\":\"x\",\"size\":\"none\"}")? == .Quality { track: "x", size: .Nothing }
@@ -15,7 +17,7 @@ test "reads each message" {
 }
 
 test "says what's wrong with the rest" {
-    for text in ["", "null", "[]", "{}", "7", "{\"type\":7}", "{\"type\":\"dance\"}", "{\"type\":\"join\"}", "{\"type\":\"join\",\"pass\":null}", "{\"type\":\"mute\",\"track\":\"x\"}", "{\"type\":\"mute\",\"track\":\"x\",\"muted\":1}", "{\"type\":\"quality\",\"track\":\"x\",\"size\":\"huge\"}", "{\"type\":\"join\",\"pass\":\"${"a".repeat(8193)}\"}"] {
+    for text in ["", "null", "[]", "{}", "7", "{\"type\":7}", "{\"type\":\"dance\"}", "{\"type\":\"join\"}", "{\"type\":\"join\",\"pass\":null}", "{\"type\":\"mute\",\"track\":\"x\"}", "{\"type\":\"mute\",\"track\":\"x\",\"muted\":1}", "{\"type\":\"quality\",\"track\":\"x\",\"size\":\"huge\"}", "{\"type\":\"join\",\"pass\":\"${"a".repeat(8193)}\"}", "{\"type\":\"join\",\"pass\":\"a\",\"keys\":7}", "{\"type\":\"join\",\"pass\":\"a\",\"keys\":\"\"}", "{\"type\":\"join\",\"pass\":\"a\",\"keys\":\"a\\\"b\"}", "{\"type\":\"join\",\"pass\":\"a\",\"keys\":\"${"a".repeat(6145)}\"}", "{\"type\":\"keys\",\"number\":1}", "{\"type\":\"keys\",\"boxes\":[]}", "{\"type\":\"keys\",\"number\":1,\"boxes\":[7]}", "{\"type\":\"keys\",\"number\":1,\"boxes\":[{\"to\":\"d\",\"box\":\"a b\"}]}"] {
         assert why(text) != "good"
     }
     let offered: [str] = [
@@ -33,7 +35,7 @@ test "says what's wrong with the rest" {
 
 test "what's sent is JSON whatever people are called" {
     for name in ["Maya", "\"},{\"", "\\", "\u{2028}🦤", "</script>"] {
-        let seen = Seen { device: "d", person: name.clone(), name: .Some(name.clone()), data: .Some("{\"a\":[1]}"), tracks: [TrackSeen { id: "t", kind: "voice", muted: false }] }
+        let seen = Seen { device: "d", person: name.clone(), name: .Some(name.clone()), data: .Some("{\"a\":[1]}"), keys: .Some("1~a"), tracks: [TrackSeen { id: "t", kind: "voice", muted: false }] }
         let whole = person_joined(seen)
         for text in [whole.clone(), joined("d", "r", artery.passes.EVERYTHING, [seen]), refusal("c", name), track_ended(name, name), answer(1, name, [.Voice], [(.Camera, name.clone())])] { let _ = std.json.Value.parse(text)? }
         let back = std.json.Value.parse(whole)?

@@ -9,9 +9,12 @@ you don't know**, as more can be added.
 The first message has to come within 10 seconds, and be one of these:
 
 ```json
-{ "type": "join", "pass": "eyJ…" }
+{ "type": "join", "pass": "eyJ…", "keys": "1~…" }
 { "type": "resume", "token": "…" }
 ```
+
+`keys` are your public ones if the call is [encrypted end to end](encryption.md), and it isn't if you leave them out. The first in a call decides
+for everyone. Artery only passes them on.
 
 Both are answered with who's here, not counting you:
 
@@ -22,7 +25,7 @@ Both are answered with who's here, not counting you:
   "resume": "mzu2hF4WjeKporDX1ntPciufHDl00ga0",
   "can": ["hear", "voice"],
   "people": [
-    { "device": "eoTX48bpa6RM", "id": "user-42", "name": "Maya", "data": { "avatar": "a.png" },
+    { "device": "eoTX48bpa6RM", "id": "user-42", "name": "Maya", "data": { "avatar": "a.png" }, "keys": "1~…",
       "tracks": [{ "id": "k3VdP0sWq9aB", "kind": "voice", "muted": false }] }
   ]
 }
@@ -68,6 +71,31 @@ There's one `RTCPeerConnection`. The browser always offers, and Artery only answ
 your first checks. A picture can come in two sizes, as simulcast with the `rid`s `s` and `l`, or in one without a `rid`. If
 the network changed, offer again with an ICE restart.
 
+## Keys
+
+Artery reads none of what's here. It only sees to it that each one gets theirs.
+
+```json
+{ "type": "keys", "number": 4, "boxes": [{ "to": "eoTX48bpa6RM", "box": "…" }] }
+```
+
+Each device gets its own box, as `{"type": "key", "device": …, "number": 4, "box": …}` with the sender's device, and you get
+`{"type": "keys-sent", "number": 4}`. A box to somebody who isn't there is dropped. The newest from each sender is given again after a `resume`.
+
+All of these are base64url without padding, with `~` between them. `S(what, …)` is each of its parts after its length in 4 bytes, the first being
+`artery {what} 1`. Numbers are written in digits, and text is UTF-8.
+
+- **Identity:** SHA-256 of `S("identity", iss, call, sub, sign, kem)`, with the public keys of Ed25519 (32 bytes) and X-Wing (1216).
+- **`keys`:** `1~{sign}~{kem}~{proof}~{voucher}`, where `proof` is the Ed25519 signature of `S("proof", identity)`, and `voucher` your app's JWT, which can be
+  empty. At most 6144 characters.
+- **`box`:** `{enc}~{ct}~{signature}`. HPKE (KEM 0x647a, KDF 1, AEAD 2, base mode) seals 32 random bytes, with
+  `S("key", from, to, number)` as `info`, where `from` and `to` are identities. The signature is over `S("box", from, to, number, enc, ct)`. At most 2048 characters.
+- **Numbers** go up from 1 for as long as you keep your identity. Refuse one that isn't higher than the last from the same identity.
+- **Frames:** the readable bytes, then an SFrame of suite 5 with the box's 32 bytes as its base key, and the readable bytes as metadata. Its
+  key number is `number * 4`, plus 0 for `voice`, 1 for `camera`, 2 for `screen` and 3 for `screen-sound`.
+- **Safety code:** SHA-512 of `S("safety code", …)` with everybody's identities in base64url, yours too, sorted. Each 5 bytes, as a number modulo 100,000, are
+  five digits, twelve times.
+
 ## The rest
 
 You can send:
@@ -104,6 +132,7 @@ An error is always the last message, and the WebSocket closes after it.
 | `pass-over` | 4000 | `until` is past |
 | `pass-invalid` | 4000 | a field is missing or wrong. The words say which |
 | `removed` | 4000, 4001 | they were put out: on joining with a pass from before, or during the call |
+| `other-encryption` | 4000 | the call is encrypted end to end and you aren't, or the other way round |
 | `call-full`, `too-many-calls`, `too-many-devices` | 4000 | |
 | `gone` | 4000 | the place to resume isn't there any more |
 | `no-pass` | 4000 | the first message wasn't one, or none came in time |

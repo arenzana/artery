@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { freePort, sleep, startArtery, until } from "./lib/artery.mjs";
-import { enter, events, hears, launchers, look, openPage, sees, startPages } from "./lib/browsers.mjs";
+import { enter, events, hears, startBrowsers, look, openPage, sees, startPages } from "./lib/browsers.mjs";
 import { startNetwork } from "./lib/network.mjs";
 
 const RED = [200, 0, 0], GREEN = [0, 160, 0], BLUE = [0, 0, 200];
@@ -15,7 +15,7 @@ before(async () => {
   network = await startNetwork({ target: ports[2] });
   artery = await startArtery({ ports, env: { MEDIA_ADDRESSES: network.address } });
   pages = await startPages(artery);
-  await Promise.all(Object.keys(launchers).map(async (kind) => { open[kind] = await launchers[kind](); }));
+  Object.assign(open, await startBrowsers());
 });
 after(async () => {
   await Promise.all(Object.values(open).map((browser) => browser.close()));

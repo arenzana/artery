@@ -1,6 +1,7 @@
 // What an app's server can ask, and every refusal. People here are only WebSockets: nobody has to be heard for this.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
 import { OTHER, SECRET, pass, sign, sleep, startArtery, until } from "./lib/artery.mjs";
@@ -133,7 +134,9 @@ test("`/up`, the browser's file and the metrics", async () => {
   const script = await fetch(`${artery.url}/artery.js`);
   assert.match(script.headers.get("content-type"), /^text\/javascript/);
   assert.equal(script.headers.get("access-control-allow-origin"), "*");
-  assert.match(await script.text(), /export async function join/);
+  const code = await script.text();
+  assert.equal(code, readFileSync(new URL("../client/dist/artery.js", import.meta.url), "utf8"));
+  assert.match(code, /export \{[^}]*\bjoin\b[^}]*\};?\s*$/);
   const metrics = await (await fetch(`http://127.0.0.1:${artery.metricsPort}/metrics`)).text();
   assert.match(metrics, /^artery_calls \d+$/m);
   for (const secret of ["maya", "demo", "shared name", SECRET]) assert.ok(!metrics.includes(secret));

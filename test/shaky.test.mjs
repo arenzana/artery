@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { freePort, sleep, startArtery, until } from "./lib/artery.mjs";
-import { enter, events, hears, hearsNothingOf, isTone, launchers, listen, openPage, startPages, state } from "./lib/browsers.mjs";
+import { enter, events, hears, hearsNothingOf, isTone, startBrowsers, listen, openPage, startPages, state } from "./lib/browsers.mjs";
 import { startNetwork, startWire } from "./lib/network.mjs";
 
 const KINDS = (process.env.PAIR ?? "chromium-webkit").split("-");
@@ -19,7 +19,7 @@ before(async () => {
   shaky = await startArtery({ ports, env: { MEDIA_ADDRESSES: network.address } });
   wire = await startWire(shaky.port);
   shakyPages = await startPages(shaky);
-  await Promise.all([...new Set(KINDS)].map(async (kind) => { open[kind] = await launchers[kind](); }));
+  Object.assign(open, await startBrowsers([...new Set(KINDS)]));
 });
 after(async () => {
   await Promise.all(Object.values(open).map((browser) => browser.close()));

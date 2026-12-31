@@ -60,7 +60,7 @@ again. Give `join` a way to get a new pass:
 
 ```js
 const freshPass = async () => (await fetch("/pass", { method: "POST" })).text();
-const call = await join(await freshPass(), { renew: freshPass, encryption: "transport" });
+const call = await join(await freshPass(), { renew: freshPass });
 ```
 
 If your server refuses, `renew` should throw. The call then ends for that person, which is right if they've been
@@ -71,7 +71,9 @@ removed since.
 - **Ask for the microphone when somebody presses Join**, not when the page loads. Browsers remember a refusal.
 - **Start with cameras off**, and let people see themselves before anyone else does.
 - **Show who's speaking** with the `speaking` event, on something more than a colour.
-- **Say that the server can hear**, for as long as calls aren't [encrypted end to end](encryption.md).
+- **Show the safety code**, or have your server [vouch for people's keys](encryption.md#knowing-its-really-them). Without either, nobody would notice
+  somebody in between. Don't call the call secure: no cryptographer has reviewed the encryption.
+- **Show who was refused.** Somebody in `call.refused` is there and can't be trusted.
 - **Show names as text.** `textContent` does, and `innerHTML` lets anyone with a clever name into your page.
 - **Have a button for sound.** Browsers can refuse to play any until somebody presses something. The `silent` event says
   so, and `call.play()` in the button's handler puts it right.

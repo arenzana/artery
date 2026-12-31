@@ -75,6 +75,19 @@ in 100 waiting for half a second at 100 people. Load of cameras wasn't measured.
 own network, the same call took more than twice as long: 50 people cost 66% instead of 29%, so Artery would be full at about 60.
 We haven't measured Linux on a real network, so try it before you count on a number.
 
+## Encryption
+
+Ten people in one call in Chromium, eight speaking and two of them with a camera, three times each way on the same Mac (`test/cost.mjs`):
+
+| | CPU, ten browsers and Artery together | Delay from one page to another |
+|---|---|---|
+| Encrypted end to end | 197 to 200% of a core | 69, 80 and 81 ms |
+| Only to Artery | 136 to 147% | 80, 81 and 84 ms |
+
+So it costs each browser about a twentieth of a core more, and no delay that we could measure. The delay is the middle one of 20, from a tone that
+begins in one page to its sound in another, and other work ran on the Mac. A new key takes the sender about 30 ms with ten people, 70 with 25 and 280 with
+100, in the worker, with a pause for frames after each person.
+
 ## Over time
 
 - **13 minutes of coming and going**, 2489 joins, a third of them vanishing without a word: none failed, 3.1 million packets

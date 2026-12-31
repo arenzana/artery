@@ -21,9 +21,9 @@ window.tone = (frequency) => {
   return out.stream.getAudioTracks()[0];
 };
 window.enter = async (pass, options = {}) => {
-  const call = (window.call = await join(pass, { encryption: "transport", server: window.arteryServer ?? "SERVER", ...options, ...(options.renews ? { renew: () => window.renew() } : {}) }));
-  for (const type of ["join", "leave", "track", "untrack", "mute", "can", "speaking", "state", "silent", "end"]) {
-    call.addEventListener(type, ({ detail }) => window.log.push({ type, at: performance.now(), person: detail.person?.id, kind: detail.track?.kind, muted: detail.muted, speaking: detail.speaking, state: detail.state, code: detail.code, can: detail.can }));
+  const call = (window.call = await join(pass, { server: window.arteryServer ?? "SERVER", ...options, ...(options.renews ? { renew: () => window.renew() } : {}) }));
+  for (const type of ["join", "leave", "track", "untrack", "mute", "can", "speaking", "state", "silent", "end", "refused", "safety-code"]) {
+    call.addEventListener(type, ({ detail }) => window.log.push({ type, at: performance.now(), person: detail.person?.id, kind: detail.track?.kind, muted: detail.muted, speaking: detail.speaking, state: detail.state, code: detail.code, can: detail.can, id: detail.id, reason: detail.reason, safetyCode: detail.safetyCode }));
   }
   return call.people.map((person) => person.id);
 };
@@ -105,9 +105,10 @@ window.ready = true;
 </script>`;
 
 /** A page of an app of its own, from another origin than Artery's. */
-export async function startPages(artery) {
+export async function startPages(artery, headers = {}) {
   const server = createServer((request, response) => {
     response.setHeader("Content-Type", "text/html");
+    for (const [name, value] of Object.entries(headers)) response.setHeader(name, value);
     response.end(PAGE.replaceAll("SERVER", artery.url));
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -122,8 +123,20 @@ export const launchers = {
   firefox: () => firefox.launch({ firefoxUserPrefs: { "media.navigator.streams.fake": true, "media.navigator.permission.disabled": true, "media.autoplay.default": 0, "media.autoplay.blocking_policy": 0, "media.peerconnection.ice.loopback": true } }),
 };
 
+/**
+ * Starts these browsers, all of them or none: if one can't, the others are closed, since a browser that's left open keeps
+ * the tests from ever ending.
+ */
+export async function startBrowsers(kinds = Object.keys(launchers), using = launchers) {
+  const started = await Promise.allSettled(kinds.map((kind) => using[kind]()));
+  const failed = started.flatMap(({ reason }, i) => (reason ? [[kinds[i], String(reason.message ?? reason).split("\n")[0]]] : []));
+  if (failed.length === 0) return Object.fromEntries(started.map(({ value }, i) => [kinds[i], value]));
+  await Promise.all(started.map(({ value }) => value?.close()));
+  throw new Error(`${failed.map(([kind, why]) => `${kind} can't start (${why})`).join("; ")}. To install the browsers: cd test && npx playwright-core install chromium firefox webkit`);
+}
+
 /** A page with its own storage. Playwright doesn't let WebKit's pages wait for each other, so each has a context. */
-export async function openPage(browser, pages, { server } = {}) {
+export async function openPage(browser, pages, { server, prepare } = {}) {
   const context = await browser.newContext();
   const page = await context.newPage();
   page.errors = [];
@@ -135,6 +148,7 @@ export async function openPage(browser, pages, { server } = {}) {
     const Real = window.RTCPeerConnection;
     window.RTCPeerConnection = class extends Real { constructor(...given) { super(...given); window.peers.push(this); } };
   }, server);
+  await prepare?.(page);
   await page.goto(pages.url);
   await page.waitForFunction(() => window.ready);
   await page.click("#go");

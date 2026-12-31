@@ -4,11 +4,11 @@ import { createSocket } from "node:dgram";
 import { networkInterfaces } from "node:os";
 import { after, before, test } from "node:test";
 import { NEAR, freePort, sleep, startArtery } from "./lib/artery.mjs";
-import { enter, hears, launchers, openPage, startPages } from "./lib/browsers.mjs";
+import { enter, hears, startBrowsers, openPage, startPages } from "./lib/browsers.mjs";
 import { startNetwork, startWire } from "./lib/network.mjs";
 
 const open = {};
-before(async () => { await Promise.all(Object.keys(launchers).map(async (kind) => { open[kind] = await launchers[kind](); })); });
+before(async () => { Object.assign(open, await startBrowsers()); });
 after(async () => { await Promise.all(Object.values(open).map((browser) => browser.close())); });
 
 /** Everybody hears everybody, over media that can only go to this address, and `check` says how it went. */

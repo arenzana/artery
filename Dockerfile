@@ -1,10 +1,10 @@
 # The browser's half, the server, and an image with only those two, OpenSSL and the C library in it.
 FROM node:24-bookworm-slim AS client
 WORKDIR /client
-COPY client/package.json client/package-lock.json client/tsconfig.json ./
+COPY client/package.json client/package-lock.json client/tsconfig.json client/build.mjs ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY client/src ./src
-RUN npx tsc -p .
+RUN node build.mjs
 
 FROM debian:trixie-slim AS server
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends clang lld curl ca-certificates git libc6-dev libssl3t64 >/dev/null

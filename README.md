@@ -9,8 +9,8 @@
 
 ![A great tree whose red sap reaches seven treehouses, with someone talking in each](brand/treehouses.webp)
 
-> **Early days.** Calls work between Chrome's, Safari's and Firefox's engines, with voices, cameras and screens. [End-to-end
-> encryption](docs/encryption.md) is designed and not built, so Artery could hear a call. Don't put it on the internet yet.
+> **Early days.** Calls work between Chrome's, Safari's and Firefox's engines, with voices, cameras and screens, on
+> one computer so far. They're [encrypted end to end](docs/encryption.md), and **no cryptographer has reviewed that**. Don't put it on the internet yet.
 
 Your app decides who may join a call. Artery does the rest: each person sends their voice, camera and screen once, and
 Artery passes them on to everybody else, in the size each one needs.
@@ -25,7 +25,7 @@ Adding calls to an app takes three steps:
 ```js
 import { join } from "https://calls.example.com/artery.js";
 
-const call = await join(pass, { encryption: "transport" });
+const call = await join(pass);
 call.addEventListener("track", ({ detail }) => tiles.append(detail.element));
 await call.voice.on();
 ```
@@ -39,9 +39,9 @@ Group calls in a chat, a support line, a class, a watch party, voice in a game: 
 see each other. Calls are for small groups, up to about 25 people. It isn't for broadcasting to thousands, and it isn't
 a meeting product: it has no pages, accounts or calendar, since those are your app's.
 
-**Nobody in the middle is to be able to listen in, Artery included.** That's the plan: calls encrypted end to end, with
-post-quantum keys, so that one recorded today can't be opened by a quantum computer later. It isn't built, because we
-found no reviewed post-quantum code for browsers. See [encryption](docs/encryption.md).
+**Artery isn't meant to be able to listen in.** Calls are encrypted end to end, with post-quantum keys, so that one recorded
+today should stay closed to a quantum computer later. No cryptographer has reviewed that, nor anyone independent the
+post-quantum code it uses. [Encryption](docs/encryption.md) says how it works, and what your app has to do so that nobody in between goes unnoticed.
 
 It passes media on without mixing or re-encoding it, so it needs little CPU.
 
@@ -67,7 +67,7 @@ It passes media on without mixing or re-encoding it, so it needs little CPU.
 | Calls: passes, several people, joining, leaving and reconnecting, `artery.js` | built |
 | For your server: the HTTP API, webhooks and metrics | built |
 | Cameras and shared screens, each sent in two sizes | built |
-| End-to-end encryption, post-quantum from the start, and safety codes | designed, waiting for reviewed code |
+| End-to-end encryption, post-quantum from the start, and safety codes | built, not reviewed |
 | Ready for others: a review of the server, one of the encryption by a cryptographer, a release | to do |
 
 [Blood Diamond](https://github.com/arenzana/blooddiamond), a team chat, will be the first app to use it. It's written

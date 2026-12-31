@@ -5,8 +5,9 @@
 
 ## Who can do what
 
-- **Artery can hear and see every call**, until [end-to-end encryption](encryption.md) is built. So can whoever controls
-  the machine it runs on.
+- **Artery can't hear or see a call** that's [encrypted end to end](encryption.md), unless it lies about people's keys and nobody
+  looks. **No cryptographer has reviewed that encryption.** With `encryption: "transport"`, Artery and whoever controls its
+  machine can hear and see everything.
 - **Whoever has an app's secret** can join any of its calls as anyone, and end them. That includes Artery itself, which
   has to know the secret to check passes.
 - **Whoever has a pass** is taken for its person until it expires. It isn't tied to a browser, and can be used again.
@@ -32,9 +33,22 @@ Everything is pinned to a version or a commit. What Artery runs:
 | OpenSSL 3 or later | DTLS and AES for media, and SHA-256 and HMAC where libsodium isn't there | yes, widely |
 | libsodium | SHA-256, HMAC and random bytes, if it's installed. The container hasn't got it | yes, widely |
 
-`artery.js` has no dependencies.
+### In the browser
 
-Only for building and testing: TypeScript, Playwright, and in Go, [Pion](https://github.com/pion/webrtc) with
+`artery.js` has these inside it. Everything else that encrypts is the browser's own WebCrypto: AES-GCM, HKDF, SHA-2 and Ed25519.
+
+| | What for | Reviewed? |
+|---|---|---|
+| [@noble/post-quantum](https://github.com/paulmillr/noble-post-quantum) 0.8.2, MIT | X-Wing: X25519 with ML-KEM-768 | **no**: "has not been independently audited yet", only by its author. It doesn't claim to take the same time whatever the key |
+| [@noble/curves](https://github.com/paulmillr/noble-curves) 2.5.2, MIT | X25519 for it | audited in 2023 and 2024, at earlier versions |
+| [@noble/hashes](https://github.com/paulmillr/noble-hashes) 2.5.1, MIT | SHA-3 for it | audited in 2022, at 1.0.0 |
+| [@hpke/core](https://github.com/dajiaji/hpke-js) 1.11.0 with @hpke/common 1.14.0, MIT | HPKE | we found no audit |
+
+A fault in ML-KEM alone wouldn't open a call, as X25519 is always combined with it. They're pinned by hash, and none runs anything when
+it's installed. We looked through them for network requests, `eval` and code loaded later, and none of that is in what we ship. We
+didn't check their mathematics beyond the [published examples](encryption.md#what-was-tested).
+
+Only for building and testing: TypeScript, esbuild 0.28.2, Playwright, and in Go, [Pion](https://github.com/pion/webrtc) with
 [coder/websocket](https://github.com/coder/websocket). None of them is in what's shipped.
 
 ### What we found when we read them

@@ -1,7 +1,7 @@
 # API reference
 
-> Built, except [end-to-end encryption](encryption.md) with `vouchedBy`, `safetyCode` and the `code` event, which are
-> only designed. Until it's there, `join` has to be told `encryption: "transport"`, and refuses without it.
+> All of this is built. Calls are [encrypted end to end](encryption.md) unless you turn it off. **No cryptographer has reviewed
+> that.**
 
 It has three sides: the pass your server signs, the client in the browser, and the requests
 your server can make. Most apps need only the first two. New here? [Get started](getting-started.md) instead.
@@ -62,6 +62,8 @@ copy](encryption.md#what-it-doesnt-hide) once real people use it.
 | `call.voice`, `call.camera`, `call.screen` | each has `on(options)`, `off()`, `mute(muted = true)`, `muted` and `track`. `on` asks the browser for the device with your `options`, such as `deviceId`, or sends a `track` of your own. A mute is instant. Sharing a screen shares its sound too, if the browser gives it |
 | `call.people` | the others who are here, each with `id`, `name`, `data`, `tracks` and `speaking` |
 | `call.can` | what you may do now |
+| `call.safetyCode` | sixty digits, the same for everybody if [nobody is in between](encryption.md#a-safety-code). `undefined` without encryption |
+| `call.refused` | those here whose keys can't be trusted, each with `id`, `name` and `reason`: `unvouched`, `unproven`, `malformed` or `repeated` |
 | `call.quality(person, "small" \| "large" \| "none")` | the size of their pictures to receive. Without it, or with `undefined`, the size of the element in your page decides, and a hidden one gets nothing |
 | `call.play()` | plays the sound after a `silent` event |
 | `call.leave()` | leaves, and lets go of the microphone, the camera and the screen |
@@ -70,13 +72,13 @@ The options of `join`:
 
 | | |
 |---|---|
-| `encryption` | `"end-to-end"` unless you say `"transport"`. Only `"transport"` is built |
+| `encryption` | `"end-to-end"` unless you say `"transport"`, and then Artery can hear the call |
 | `renew` | a function that gets a new pass, for coming back after a long time away. It throws if they may not |
 | `server` | where Artery is, such as `"https://calls.example.com"`. Needed when `artery.js` comes from somewhere else |
-| `vouchedBy` | not built: your server's public key, if it [vouches for people's](encryption.md#knowing-its-really-them) |
+| `vouch` | `keys`, your server's public ones, and `ask`, which gets its word for this browser's, if it [vouches for people's](encryption.md#your-server-vouches-for-keys) |
 
-The call tells you of these events, with what's in brackets in `detail`. They wait until you have the call, so **add your
-listeners right after `join`, before anything else you wait for**:
+The call tells you of these events, with what's in brackets in `detail`. They wait until you have the call, so **add your listeners right after
+`await join()`**. You're then told of whoever and whatever was already there as well, though `people` has them too:
 
 | | |
 |---|---|
@@ -87,9 +89,12 @@ listeners right after `join`, before anything else you wait for**:
 | `can` (`can`) | your server changed what you may do |
 | `state` (`state`) | `connecting`, `connected`, `reconnecting` or `ended` |
 | `silent` | the browser won't play sound until somebody presses something. Show a button that calls `call.play()` |
+| `safety-code` (`safetyCode`) | it's another one, since somebody came or left |
+| `refused` (`id`, `name`, `reason`) | somebody is here whose keys can't be trusted |
 | `end` (`code`, `message`) | it's over for you, and why |
 
-What goes wrong is an `ArteryError` with a `code`: `not-allowed` from `on`, `unreachable` from `join`, and the
+What goes wrong is an `ArteryError` with a `code`: `not-allowed` from `on`, `unreachable`,
+`encryption-unsupported` and `bad-option` from `join`, `encryption-failed` in `end` if a new key couldn't be made, and the
 [refusals](PROTOCOL.md#refusals) of the server.
 
 A dropped network reconnects by itself, and people in the call see no one leave for the first 15 seconds.
