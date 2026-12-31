@@ -4,7 +4,7 @@ import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
-import { OTHER, SECRET, pass, sign, sleep, startArtery, until } from "./lib/artery.mjs";
+import { NEAR, OTHER, SECRET, pass, sign, sleep, startArtery, until } from "./lib/artery.mjs";
 import { joinBare } from "./lib/bare.mjs";
 
 let artery, hooks;
@@ -149,6 +149,15 @@ test("`/up`, the browser's file and the metrics", async () => {
   for (const secret of ["maya", "demo", "shared name", SECRET]) assert.ok(!metrics.includes(secret));
   assert.equal((await fetch(`${artery.url}/metrics`)).status, 404);
   assert.equal((await fetch(`http://127.0.0.1:${artery.metricsPort}/v1/apps/demo/calls`)).status, 404);
+});
+
+test("the counts are for this machine only, unless they're wanted elsewhere, and so can the API be", { skip: NEAR === "127.0.0.1" }, async () => {
+  const answers = (port) => fetch(`http://${NEAR}:${port}/up`).then(() => true, () => false);
+  assert.deepEqual([await answers(artery.port), await answers(artery.metricsPort)], [true, false]);
+  const other = await startArtery({ env: { LISTEN_ON: "127.0.0.1", METRICS_ON: "0.0.0.0" } });
+  assert.deepEqual([await answers(other.port), await answers(other.metricsPort)], [false, true]);
+  assert.equal(await other.stop(), 0);
+  await assert.rejects(startArtery({ env: { METRICS_ON: "localhost" } }), /METRICS_ON must be an IPv4 address/);
 });
 
 test("webhooks tell what happened, in order, signed", async () => {

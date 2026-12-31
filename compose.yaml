@@ -17,8 +17,19 @@ services:
       APPS_FILE: /etc/artery/apps.json
       MEDIA_ADDRESSES: ${MEDIA_ADDRESSES:?the address where browsers can reach port 7882}
       MEDIA_TCP_PORT: ${MEDIA_TCP_PORT:-7882}
+      # In here the counts have to listen on every address for Docker to reach them. The line above keeps them on this machine.
+      METRICS_ON: 0.0.0.0
     volumes:
+      # The secrets are in it: `sudo chown 65532 apps.json && sudo chmod 400 apps.json` lets Artery read it, and nobody else.
       - ./apps.json:/etc/artery/apps.json:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # Far above what calls need, so that a fault in Artery can't take the machine with it. A call with 25 cameras takes up to 1 GB,
+    # as the last 1024 packets to each viewer are kept in case they're lost.
+    mem_limit: 2g
+    # It has 8 threads, and starts no other program.
+    pids_limit: 64
+    # Up to 10,000 connections to the API, 4352 WebSockets and 1024 for media over TCP. Docker may give it only 1024.
+    ulimits:
+      nofile: 16384

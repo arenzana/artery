@@ -41,3 +41,11 @@ test "any file at all is read or refused, and never a trap" {
         true
     }
 }
+
+test "a port listens where it's told, and otherwise where it's usual" {
+    let near = std.sys.Ipv4Addr.LOCALHOST
+    for text in [Option<str>.None, .Some(""), .Some(" ")] { assert place_of("METRICS_ON", text, near)? == near }
+    assert place_of("METRICS_ON", .Some("0.0.0.0"), near)? == std.sys.Ipv4Addr.UNSPECIFIED
+    assert place_of("LISTEN_ON", .Some(" 10.0.0.7 "), near)?.text() == "10.0.0.7"
+    for text in ["localhost", "::1", "10.0.0.7:80", "*"] { assert (try place_of("LISTEN_ON", .Some(text.clone()), near)) is .Err(_) }
+}
