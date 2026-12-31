@@ -210,3 +210,119 @@ for (const kind of ["chromium", "webkit", "firefox"]) {
     await leaveAll([maya, late]);
   });
 }
+
+/** Stands in for the browser's devices. Each question waits until the test answers it, as somebody does with the browser's. */
+const devices = (page) => page.addInitScript(() => {
+  window.asked = [];
+  window.given = [];
+  const ask = (kinds) => new Promise((done) => window.asked.push((sound = true) => {
+    const stream = new MediaStream();
+    if (kinds.includes("audio") && (sound || kinds.length === 1)) stream.addTrack(tone(700));
+    if (kinds.includes("video")) stream.addTrack(picture("#c00", 320, 180));
+    window.given.push(...stream.getTracks());
+    done(stream);
+  }));
+  MediaDevices.prototype.getUserMedia = ({ audio }) => ask([audio ? "audio" : "video"]);
+  MediaDevices.prototype.getDisplayMedia = () => ask(["video", "audio"]);
+  /** What's still on, after a moment. */
+  window.live = async () => {
+    await new Promise((done) => setTimeout(done, 300));
+    return window.given.filter((track) => track.readyState === "live").map((track) => track.kind);
+  };
+});
+
+for (const kind of ["chromium", "webkit", "firefox"]) {
+  test(`in ${kind}, a device that's allowed too late stays off`, async () => {
+    const page = await openPage(open[kind], pages, { prepare: devices });
+    await enter(page, `too late ${kind}`, "maya");
+    const told = await page.evaluate(async () => {
+      const told = {};
+      const code = (promise) => promise.then(() => "on", (error) => error.code);
+      for (const source of ["voice", "camera", "screen"]) {
+        const on = code(call[source].on());
+        await call[source].off();
+        window.asked.pop()();
+        told[source] = [await on, await window.live(), call[source].track ?? null];
+      }
+      // The second question is the one that counts, whichever is answered first.
+      const first = code(call.voice.on());
+      const second = code(call.voice.on());
+      window.asked.pop()();
+      told.second = [await second, await window.live()];
+      window.asked.pop()();
+      told.first = [await first, await window.live()];
+      // Muted while the browser was still asking.
+      const muted = code(call.voice.on());
+      call.voice.mute();
+      window.asked.pop()();
+      told.muted = [await muted, call.voice.muted, call.voice.track.enabled];
+      const left = ["voice", "camera", "screen"].map((source) => code(call[source].on()));
+      await call.leave();
+      for (const answer of window.asked.splice(0)) answer();
+      told.left = [await Promise.all(left), await window.live()];
+      told.after = [await code(call.voice.on()), window.asked.length];
+      return told;
+    });
+    assert.deepEqual(told, {
+      voice: ["cancelled", [], null],
+      camera: ["cancelled", [], null],
+      screen: ["cancelled", [], null],
+      second: ["on", ["audio"]],
+      first: ["cancelled", ["audio"]],
+      muted: ["on", true, false],
+      left: [["ended", "ended", "ended"], []],
+      after: ["ended", 0],
+    });
+    await leaveAll([page]);
+  });
+
+  test(`in ${kind}, the sound of a screen ends with its share`, async () => {
+    const page = await openPage(open[kind], pages, { prepare: devices });
+    const friend = await openPage(open.chromium, pages);
+    const name = `screens ${kind}`;
+    await enter(page, name, "maya");
+    await enter(friend, name, "friend");
+    const share = (sound) => page.evaluate(async (sound) => {
+      const on = call.screen.on();
+      window.asked.pop()(sound);
+      await on;
+    }, sound);
+    const seen = () => friend.evaluate(() => call.people.flatMap((person) => person.tracks.map((track) => `${track.kind}${track.muted ? " muted" : ""}`)).sort().join());
+    await share(true);
+    await until("both", async () => (await seen()) === "screen,screen-sound");
+    await page.evaluate(() => call.screen.mute());
+    await until("both muted", async () => (await seen()) === "screen muted,screen-sound muted");
+    // Another share, without sound: the first one's must not be heard any more.
+    await share(false);
+    await until("only the picture", async () => (await seen()) === "screen", 4000);
+    assert.deepEqual(await page.evaluate(() => window.live()), ["video"]);
+    await share(true);
+    await until("both again", async () => (await seen()) === "screen,screen-sound");
+    await page.evaluate(() => call.screen.off());
+    assert.deepEqual(await page.evaluate(() => window.live()), []);
+    await share(true);
+    assert.equal((await artery.api("PATCH", `/calls/${encodeURIComponent(name)}/people/maya`, { body: { can: ["hear"] } })).status, 200);
+    await until("told", async () => (await events(page, "can")).at(-1)?.can.join() === "hear");
+    assert.deepEqual(await page.evaluate(() => window.live()), []);
+    assert.equal((await artery.api("PATCH", `/calls/${encodeURIComponent(name)}/people/maya`, { body: { can: ["screen"] } })).status, 200);
+    await until("told again", async () => (await events(page, "can")).at(-1)?.can.join() === "screen");
+    await share(true);
+    await page.evaluate(() => call.leave());
+    assert.deepEqual(await page.evaluate(() => window.live()), []);
+    await leaveAll([page, friend]);
+  });
+}
+
+test("a right that's taken while the browser asks keeps the microphone off", async () => {
+  const page = await openPage(open.chromium, pages, { prepare: devices });
+  await enter(page, "asking", "maya");
+  await page.evaluate(() => { window.pending = call.voice.on().then(() => "on", (error) => error.code); });
+  for (const can of [["hear"], ["hear", "voice"]]) {
+    assert.equal((await artery.api("PATCH", "/calls/asking/people/maya", { body: { can } })).status, 200);
+    await until("told", async () => (await events(page, "can")).at(-1)?.can.join() === can.join());
+  }
+  await page.evaluate(() => window.asked.pop()());
+  assert.equal(await page.evaluate(() => window.pending), "cancelled");
+  assert.deepEqual(await page.evaluate(() => window.live()), []);
+  await leaveAll([page]);
+});

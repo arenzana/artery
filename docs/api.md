@@ -59,7 +59,7 @@ copy](encryption.md#what-it-doesnt-hide) once real people use it.
 | | |
 |---|---|
 | `join(pass, options)` | joins, and answers a `Call` |
-| `call.voice`, `call.camera`, `call.screen` | each has `on(options)`, `off()`, `mute(muted = true)`, `muted` and `track`. `on` asks the browser for the device with your `options`, such as `deviceId`, or sends a `track` of your own. A mute is instant. Sharing a screen shares its sound too, if the browser gives it |
+| `call.voice`, `call.camera`, `call.screen` | each has `on(options)`, `off()`, `mute(muted = true)`, `muted` and `track`. `on` asks the browser for the device with your `options`, such as `deviceId`, or sends a `track` of your own. A mute is instant. Sharing a screen shares its sound too, if the browser gives it, and a mute silences both. `off` also counts while the browser is still asking: `on` then fails with `cancelled`, and lets go of what it's given |
 | `call.people` | the others who are here, each with `id`, `name`, `data`, `tracks` and `speaking` |
 | `call.can` | what you may do now |
 | `call.safetyCode` | sixty digits, the same for everybody if [nobody is in between](encryption.md#a-safety-code). `undefined` without encryption |
@@ -93,7 +93,7 @@ The call tells you of these events, with what's in brackets in `detail`. They wa
 | `refused` (`id`, `name`, `reason`) | somebody is here whose keys can't be trusted |
 | `end` (`code`, `message`) | it's over for you, and why |
 
-What goes wrong is an `ArteryError` with a `code`: `not-allowed` from `on`, `unreachable`,
+What goes wrong is an `ArteryError` with a `code`: `not-allowed`, `cancelled`, `nothing-found` and `ended` (the call is over) from `on`, `unreachable`,
 `encryption-unsupported` and `bad-option` from `join`, `encryption-failed` in `end` if a new key couldn't be made, and the
 [refusals](PROTOCOL.md#refusals) of the server.
 

@@ -188,6 +188,10 @@ export class Source {
   #track: MediaStreamTrack | undefined;
   #isOurs = false;
   #muted = false;
+  /** Goes up with each `on` and `off`, so that one that waited for the browser knows whether it still counts. */
+  #turn = 0;
+  /** What `mute` said while the browser was asking. */
+  #mutedMeanwhile: boolean | undefined;
   constructor(readonly kind: Kind, private readonly call: Call) {}
 
   /** What's being sent, or nothing. */
@@ -200,28 +204,48 @@ export class Source {
 
   /**
    * Starts sending. Asks the browser for the microphone, the camera or the screen, unless you give a `track` of your own.
-   * Anything else in `options` is passed to the browser, such as `deviceId`.
+   * Anything else in `options` is passed to the browser, such as `deviceId`. It fails with `cancelled` if `off()`, another
+   * `on()` or a change of rights came first, and with `ended` if the call did: what the browser gives after that is let go.
    */
   async on(options: MediaTrackConstraints & { track?: MediaStreamTrack; muted?: boolean } = {}): Promise<void> {
-    if (!this.call.can.includes(rightFor(this.kind))) throw new ArteryError("not-allowed", `The pass doesn't let you send your ${this.kind}`);
+    this.#check();
+    const turn = ++this.#turn;
+    this.#mutedMeanwhile = undefined;
     const { track, muted, ...constraints } = options;
     const [found, sound] = track ? [track, undefined] : await this.#ask(constraints);
-    if (!found) throw new ArteryError("nothing-found", `The browser gave nothing to send as ${this.kind}`);
-    this.#drop();
-    this.#track = found;
-    this.#isOurs = !track;
-    this.#muted = muted ?? false;
-    found.enabled = !this.#muted;
-    // The browser's own button to stop sharing, or a microphone that was unplugged.
-    found.addEventListener("ended", () => {
-      if (this.#track === found) void this.off();
-    });
-    if (sound) await this.call._screenSound.on({ track: sound });
-    await this.call._changed();
-    if (this.#track === found && this.call._refused.has(this.kind)) {
-      this.#drop();
-      throw new ArteryError("not-allowed", `The pass doesn't let you send your ${this.kind}`);
+    if (!found || turn !== this.#turn) {
+      // Somebody may take a minute to answer the browser, and have changed their mind.
+      if (!track) for (const it of [found, sound]) it?.stop();
+      throw found ? this.#whyNot() : new ArteryError("nothing-found", `The browser gave nothing to send as ${this.kind}`);
     }
+    this._take(found, !track, this.#mutedMeanwhile ?? muted ?? false);
+    // Whatever sound the last share had ends with it, also when this one has none.
+    if (this.kind === "screen") this.call._screenSound._take(sound, true, this.#muted);
+    await this.call._changed();
+    if (turn !== this.#turn) throw this.#whyNot();
+    if (this.call._refused.has(this.kind)) {
+      this._end();
+      throw this.#notAllowed();
+    }
+  }
+
+  #check(): void {
+    if (this.call.state === "ended") throw new ArteryError("ended", "The call is over");
+    if (!this.call.can.includes(rightFor(this.kind))) throw this.#notAllowed();
+  }
+
+  #notAllowed(): ArteryError {
+    return new ArteryError("not-allowed", `The pass doesn't let you send your ${this.kind}`);
+  }
+
+  /** Why something that was started didn't go on. */
+  #whyNot(): ArteryError {
+    try {
+      this.#check();
+    } catch (error) {
+      return error as ArteryError;
+    }
+    return new ArteryError("cancelled", `Your ${this.kind} was turned off, or on again, before this was done`);
   }
 
   async #ask(constraints: MediaTrackConstraints): Promise<[MediaStreamTrack | undefined, MediaStreamTrack | undefined]> {
@@ -234,31 +258,42 @@ export class Source {
     return [stream.getVideoTracks()[0], stream.getAudioTracks()[0]];
   }
 
-  /** Stops sending, and lets go of the device. */
+  /** Stops sending, and lets go of the device, also if the browser is still asking for it. */
   async off(): Promise<void> {
-    if (!this.#track) return;
-    this.#drop();
-    if (this.kind === "screen") await this.call._screenSound.off();
-    await this.call._changed();
+    const wasOn = this.#track !== undefined;
+    this._end();
+    if (wasOn) await this.call._changed();
   }
 
-  /** Silences it, or brings it back, at once and without asking the browser again. */
+  /** Silences it, or brings it back, at once and without asking the browser again. A screen's sound goes with it. */
   mute(muted = true): void {
+    this.#mutedMeanwhile = muted;
+    if (this.kind === "screen") this.call._screenSound.mute(muted);
     if (this.#muted === muted) return;
     this.#muted = muted;
     if (this.#track) this.#track.enabled = !muted;
     this.call._mute(this.kind, muted);
   }
 
-  /** Lets go of the track without telling anyone. */
-  #drop(): void {
-    if (this.#isOurs) this.#track?.stop();
-    this.#track = undefined;
+  /** @internal Has this instead of what it had, or nothing. `isOurs` when the browser gave it to us, so that we let go of it. */
+  _take(track: MediaStreamTrack | undefined, isOurs: boolean, muted: boolean): void {
+    if (this.#isOurs && this.#track !== track) this.#track?.stop();
+    this.#track = track;
+    this.#isOurs = isOurs;
+    this.#muted = muted;
+    if (!track) return;
+    track.enabled = !muted;
+    // The browser's own button to stop sharing, or a microphone that was unplugged.
+    track.addEventListener("ended", () => {
+      if (this.#track === track) void this.off();
+    });
   }
 
-  /** @internal */
+  /** @internal Lets go of everything, and of what's still being asked for, without telling anyone. */
   _end(): void {
-    this.#drop();
+    this.#turn++;
+    this._take(undefined, false, this.#muted);
+    if (this.kind === "screen") this.call._screenSound._end();
   }
 }
 
@@ -601,7 +636,7 @@ export class Call extends EventTarget {
     this.#can = can;
     this._refused.clear();
     if (isSame) return;
-    for (const source of [this.voice, this.camera, this.screen, this._screenSound]) if (source.track && !can.includes(rightFor(source.kind))) source._end();
+    for (const source of [this.voice, this.camera, this.screen, this._screenSound]) if (!can.includes(rightFor(source.kind))) source._end();
     this.#emit("can", { can });
   }
 
